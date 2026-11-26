@@ -55,7 +55,13 @@ foreach ($ref in $References) {
 
 $CscArgs += $SourceFile
 
-Write-Host "Derleniyor: $OutputExe" -ForegroundColor Cyan
+$ModulesDir = Join-Path $RootDir "src\Modules"
+$ModuleFiles = @(Get-ChildItem -Path $ModulesDir -Filter "*.cs" -ErrorAction SilentlyContinue | Sort-Object FullName)
+foreach ($modFile in $ModuleFiles) {
+    $CscArgs += $modFile.FullName
+}
+
+Write-Host ("Derleniyor: {0} ({1} modul dosyasi dahil)" -f $OutputExe, $ModuleFiles.Count) -ForegroundColor Cyan
 & $CscPath @CscArgs
 if ($LASTEXITCODE -ne 0) {
     Write-Error "Derleme basarisiz oldu (ExitCode=$LASTEXITCODE)"

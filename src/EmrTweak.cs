@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Management;
@@ -11,12 +12,14 @@ using System.Security.Principal;
 using System.ServiceProcess;
 using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Markup;
 using System.Windows.Media;
 using Microsoft.Win32;
+using EmrTweak.Modules;
 
 namespace EmrTweak
 {
@@ -124,6 +127,9 @@ namespace EmrTweak
         public string ActivePowerPlan { get; set; }
         public string ActivePowerPlanGuid { get; set; }
         public string NetshTcpGlobalRaw { get; set; }
+        public bool? TcpRssEnabled { get; set; }
+        public string TcpAutoTuningLevel { get; set; }
+        public string TcpEcnCapability { get; set; }
         public bool IsSafeBootEnabled { get; set; }
 
         public SystemContext()
@@ -140,7 +146,533 @@ namespace EmrTweak
             ActivePowerPlan = "-";
             ActivePowerPlanGuid = string.Empty;
             NetshTcpGlobalRaw = string.Empty;
+            TcpRssEnabled = null;
+            TcpAutoTuningLevel = string.Empty;
+            TcpEcnCapability = string.Empty;
             IsSafeBootEnabled = false;
+        }
+    }
+
+    public sealed class RegistrySnapshotEntry
+    {
+        public string TweakId { get; set; }
+        public string Hive { get; set; }
+        public string SubKey { get; set; }
+        public string ValueName { get; set; }
+        public bool Existed { get; set; }
+        public string Kind { get; set; }
+        public string Value { get; set; }
+
+        public RegistrySnapshotEntry()
+        {
+            TweakId = string.Empty;
+            Hive = string.Empty;
+            SubKey = string.Empty;
+            ValueName = string.Empty;
+            Existed = false;
+            Kind = "String";
+            Value = string.Empty;
+        }
+
+        public string CompositeKey()
+        {
+            return (TweakId + "|" + Hive + "|" + SubKey + "|" + ValueName).ToLowerInvariant();
+        }
+    }
+
+    public static class SnapshotManager
+    {
+        private static readonly object SyncLock = new object();
+        private static string _activeTweakId = null;
+        private static List<RegistrySnapshotEntry> _currentSessionEntries = null;
+        private static Dictionary<string, RegistrySnapshotEntry> _baselineReg = null;
+        private static Dictionary<string, string> _baselineStates = null;
+
+        public static string SnapshotsDirectory
+        {
+            get
+            {
+                string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+                return Path.Combine(Path.Combine(localAppData, "EmrTweak"), "Snapshots");
+            }
+        }
+
+        public static string BaselinePath
+        {
+            get { return Path.Combine(SnapshotsDirectory, "baseline.json"); }
+        }
+
+        public sealed class SnapshotScope : IDisposable
+        {
+            private readonly string _previousTweakId;
+            private readonly List<RegistrySnapshotEntry> _previousEntries;
+            private readonly string _tweakId;
+            private bool _disposed;
+
+            public SnapshotScope(string tweakId)
+            {
+                _tweakId = tweakId;
+                lock (SyncLock)
+                {
+                    _previousTweakId = _activeTweakId;
+                    _previousEntries = _currentSessionEntries;
+                    _activeTweakId = tweakId;
+                    _currentSessionEntries = new List<RegistrySnapshotEntry>();
+                }
+            }
+
+            public string LastSavedSnapshotPath { get; private set; }
+
+            public void Dispose()
+            {
+                if (_disposed) return;
+                _disposed = true;
+                List<RegistrySnapshotEntry> captured = null;
+                lock (SyncLock)
+                {
+                    captured = _currentSessionEntries;
+                    _activeTweakId = _previousTweakId;
+                    _currentSessionEntries = _previousEntries;
+                }
+                if (captured != null && captured.Count > 0)
+                {
+                    LastSavedSnapshotPath = WriteTimestampedSnapshot(_tweakId, captured);
+                }
+            }
+        }
+
+        public static SnapshotScope BeginTweakScope(string tweakId)
+        {
+            EnsureBaselineLoaded();
+            return new SnapshotScope(tweakId);
+        }
+
+        public static bool IsCapturing
+        {
+            get
+            {
+                lock (SyncLock)
+                {
+                    return !string.IsNullOrEmpty(_activeTweakId);
+                }
+            }
+        }
+
+        public static string HiveToString(RegistryHive hive)
+        {
+            return hive == RegistryHive.LocalMachine ? "HKLM" : "HKCU";
+        }
+
+        public static RegistryHive StringToHive(string hive)
+        {
+            if (string.Equals(hive, "HKLM", StringComparison.OrdinalIgnoreCase))
+            {
+                return RegistryHive.LocalMachine;
+            }
+            return RegistryHive.CurrentUser;
+        }
+
+        public static void RecordRegistryBeforeChange(RegistryHive hive, string subKey, string valueName)
+        {
+            string tweakId;
+            lock (SyncLock)
+            {
+                tweakId = _activeTweakId;
+            }
+            if (string.IsNullOrEmpty(tweakId))
+            {
+                return;
+            }
+            if (!string.IsNullOrEmpty(subKey) && subKey.IndexOf(@"Software\EmrTweak\Backups", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                return;
+            }
+
+            EnsureBaselineLoaded();
+
+            RegistryValueKind kind;
+            bool existed;
+            string serialized = SystemEngine.ReadRegSerialized(hive, subKey, valueName, out existed, out kind);
+
+            RegistrySnapshotEntry entry = new RegistrySnapshotEntry
+            {
+                TweakId = tweakId,
+                Hive = HiveToString(hive),
+                SubKey = subKey == null ? string.Empty : subKey,
+                ValueName = valueName == null ? string.Empty : valueName,
+                Existed = existed,
+                Kind = kind.ToString(),
+                Value = serialized == null ? string.Empty : serialized
+            };
+
+            string ckey = entry.CompositeKey();
+            bool baselineChanged = false;
+            lock (SyncLock)
+            {
+                if (_currentSessionEntries != null)
+                {
+                    bool alreadyInSession = false;
+                    for (int i = 0; i < _currentSessionEntries.Count; i++)
+                    {
+                        if (_currentSessionEntries[i].CompositeKey() == ckey)
+                        {
+                            alreadyInSession = true;
+                            break;
+                        }
+                    }
+                    if (!alreadyInSession)
+                    {
+                        _currentSessionEntries.Add(entry);
+                    }
+                }
+
+                if (!_baselineReg.ContainsKey(ckey))
+                {
+                    _baselineReg[ckey] = entry;
+                    baselineChanged = true;
+                }
+            }
+
+            if (baselineChanged)
+            {
+                SaveBaselineFile();
+            }
+        }
+
+        public static void SaveStateBaseline(string stateKey, string stateValue)
+        {
+            if (string.IsNullOrEmpty(stateKey)) return;
+            EnsureBaselineLoaded();
+            bool changed = false;
+            lock (SyncLock)
+            {
+                if (!_baselineStates.ContainsKey(stateKey))
+                {
+                    _baselineStates[stateKey] = stateValue == null ? string.Empty : stateValue;
+                    changed = true;
+                }
+            }
+            if (changed)
+            {
+                SaveBaselineFile();
+            }
+        }
+
+        public static string GetStateBaseline(string stateKey)
+        {
+            if (string.IsNullOrEmpty(stateKey)) return null;
+            EnsureBaselineLoaded();
+            lock (SyncLock)
+            {
+                string val;
+                if (_baselineStates.TryGetValue(stateKey, out val))
+                {
+                    return val;
+                }
+            }
+            return null;
+        }
+
+        public static bool HasRegistryBaselineForTweak(string tweakId)
+        {
+            if (string.IsNullOrEmpty(tweakId)) return false;
+            EnsureBaselineLoaded();
+            lock (SyncLock)
+            {
+                foreach (RegistrySnapshotEntry e in _baselineReg.Values)
+                {
+                    if (string.Equals(e.TweakId, tweakId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        public static int RestoreTweakFromBaseline(string tweakId)
+        {
+            if (string.IsNullOrEmpty(tweakId)) return 0;
+            EnsureBaselineLoaded();
+            List<RegistrySnapshotEntry> matches = new List<RegistrySnapshotEntry>();
+            lock (SyncLock)
+            {
+                foreach (RegistrySnapshotEntry e in _baselineReg.Values)
+                {
+                    if (string.Equals(e.TweakId, tweakId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        matches.Add(e);
+                    }
+                }
+            }
+
+            int restored = 0;
+            foreach (RegistrySnapshotEntry e in matches)
+            {
+                RegistryHive hive = StringToHive(e.Hive);
+                if (!e.Existed)
+                {
+                    SystemEngine.DeleteRegValueRaw(hive, e.SubKey, e.ValueName);
+                }
+                else
+                {
+                    RegistryValueKind kind = RegistryValueKind.String;
+                    try
+                    {
+                        kind = (RegistryValueKind)Enum.Parse(typeof(RegistryValueKind), e.Kind, true);
+                    }
+                    catch
+                    {
+                        kind = RegistryValueKind.String;
+                    }
+                    SystemEngine.WriteRegSerializedRaw(hive, e.SubKey, e.ValueName, kind, e.Value);
+                }
+                restored++;
+            }
+            return restored;
+        }
+
+        public static void RemoveTweakFromBaseline(string tweakId)
+        {
+            if (string.IsNullOrEmpty(tweakId)) return;
+            EnsureBaselineLoaded();
+            bool changed = false;
+            lock (SyncLock)
+            {
+                List<string> toRemove = new List<string>();
+                foreach (KeyValuePair<string, RegistrySnapshotEntry> kv in _baselineReg)
+                {
+                    if (string.Equals(kv.Value.TweakId, tweakId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        toRemove.Add(kv.Key);
+                    }
+                }
+                foreach (string k in toRemove)
+                {
+                    _baselineReg.Remove(k);
+                    changed = true;
+                }
+            }
+            if (changed)
+            {
+                SaveBaselineFile();
+            }
+        }
+
+        private static void EnsureBaselineLoaded()
+        {
+            lock (SyncLock)
+            {
+                if (_baselineReg != null && _baselineStates != null)
+                {
+                    return;
+                }
+                _baselineReg = new Dictionary<string, RegistrySnapshotEntry>();
+                _baselineStates = new Dictionary<string, string>();
+            }
+
+            try
+            {
+                if (!File.Exists(BaselinePath))
+                {
+                    return;
+                }
+                string json = File.ReadAllText(BaselinePath, Encoding.UTF8);
+                ParseBaselineJson(json);
+            }
+            catch
+            {
+            }
+        }
+
+        private static string WriteTimestampedSnapshot(string tweakId, List<RegistrySnapshotEntry> entries)
+        {
+            try
+            {
+                Directory.CreateDirectory(SnapshotsDirectory);
+                string safeId = string.IsNullOrEmpty(tweakId) ? "batch" : tweakId;
+                foreach (char c in Path.GetInvalidFileNameChars())
+                {
+                    safeId = safeId.Replace(c, '_');
+                }
+                string fileName = string.Format("snapshot_{0:yyyyMMdd_HHmmssfff}_{1}.json", DateTime.Now, safeId);
+                string fullPath = Path.Combine(SnapshotsDirectory, fileName);
+
+                StringBuilder sb = new StringBuilder();
+                sb.AppendLine("{");
+                sb.AppendLine(string.Format("  \"timestamp\": \"{0}\",", JsonEscape(DateTime.Now.ToString("o"))));
+                sb.AppendLine(string.Format("  \"tweakId\": \"{0}\",", JsonEscape(safeId)));
+                sb.AppendLine("  \"entries\": [");
+                for (int i = 0; i < entries.Count; i++)
+                {
+                    RegistrySnapshotEntry e = entries[i];
+                    sb.Append("    {");
+                    sb.Append(string.Format("\"tweakId\":\"{0}\",", JsonEscape(e.TweakId)));
+                    sb.Append(string.Format("\"hive\":\"{0}\",", JsonEscape(e.Hive)));
+                    sb.Append(string.Format("\"subKey\":\"{0}\",", JsonEscape(e.SubKey)));
+                    sb.Append(string.Format("\"valueName\":\"{0}\",", JsonEscape(e.ValueName)));
+                    sb.Append(string.Format("\"existed\":{0},", e.Existed ? "true" : "false"));
+                    sb.Append(string.Format("\"kind\":\"{0}\",", JsonEscape(e.Kind)));
+                    sb.Append(string.Format("\"value\":\"{0}\"", JsonEscape(e.Value)));
+                    sb.Append(i < entries.Count - 1 ? "}," : "}");
+                    sb.AppendLine();
+                }
+                sb.AppendLine("  ]");
+                sb.AppendLine("}");
+
+                File.WriteAllText(fullPath, sb.ToString(), new UTF8Encoding(false));
+                return fullPath;
+            }
+            catch
+            {
+                return string.Empty;
+            }
+        }
+
+        private static void SaveBaselineFile()
+        {
+            try
+            {
+                Directory.CreateDirectory(SnapshotsDirectory);
+                List<RegistrySnapshotEntry> regList;
+                List<KeyValuePair<string, string>> stateList;
+                lock (SyncLock)
+                {
+                    regList = new List<RegistrySnapshotEntry>(_baselineReg.Values);
+                    stateList = new List<KeyValuePair<string, string>>(_baselineStates);
+                }
+
+                StringBuilder sb = new StringBuilder();
+                sb.AppendLine("{");
+                sb.AppendLine(string.Format("  \"updatedAt\": \"{0}\",", JsonEscape(DateTime.Now.ToString("o"))));
+                sb.AppendLine("  \"states\": [");
+                for (int i = 0; i < stateList.Count; i++)
+                {
+                    sb.Append(string.Format("    {{\"key\":\"{0}\",\"value\":\"{1}\"}}",
+                        JsonEscape(stateList[i].Key),
+                        JsonEscape(stateList[i].Value)));
+                    sb.AppendLine(i < stateList.Count - 1 ? "," : string.Empty);
+                }
+                sb.AppendLine("  ],");
+                sb.AppendLine("  \"registry\": [");
+                for (int i = 0; i < regList.Count; i++)
+                {
+                    RegistrySnapshotEntry e = regList[i];
+                    sb.Append("    {");
+                    sb.Append(string.Format("\"tweakId\":\"{0}\",", JsonEscape(e.TweakId)));
+                    sb.Append(string.Format("\"hive\":\"{0}\",", JsonEscape(e.Hive)));
+                    sb.Append(string.Format("\"subKey\":\"{0}\",", JsonEscape(e.SubKey)));
+                    sb.Append(string.Format("\"valueName\":\"{0}\",", JsonEscape(e.ValueName)));
+                    sb.Append(string.Format("\"existed\":{0},", e.Existed ? "true" : "false"));
+                    sb.Append(string.Format("\"kind\":\"{0}\",", JsonEscape(e.Kind)));
+                    sb.Append(string.Format("\"value\":\"{0}\"", JsonEscape(e.Value)));
+                    sb.Append(i < regList.Count - 1 ? "}," : "}");
+                    sb.AppendLine();
+                }
+                sb.AppendLine("  ]");
+                sb.AppendLine("}");
+
+                File.WriteAllText(BaselinePath, sb.ToString(), new UTF8Encoding(false));
+            }
+            catch
+            {
+            }
+        }
+
+        private static void ParseBaselineJson(string json)
+        {
+            if (string.IsNullOrEmpty(json)) return;
+            string[] lines = json.Split(new char[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+            foreach (string raw in lines)
+            {
+                string line = raw.Trim();
+                if (line.StartsWith("{\"key\":", StringComparison.Ordinal))
+                {
+                    string k = ExtractJsonStringField(line, "key");
+                    string v = ExtractJsonStringField(line, "value");
+                    if (!string.IsNullOrEmpty(k))
+                    {
+                        lock (SyncLock) { _baselineStates[k] = v; }
+                    }
+                }
+                else if (line.StartsWith("{\"tweakId\":", StringComparison.Ordinal))
+                {
+                    RegistrySnapshotEntry e = new RegistrySnapshotEntry();
+                    e.TweakId = ExtractJsonStringField(line, "tweakId");
+                    e.Hive = ExtractJsonStringField(line, "hive");
+                    e.SubKey = ExtractJsonStringField(line, "subKey");
+                    e.ValueName = ExtractJsonStringField(line, "valueName");
+                    e.Existed = line.IndexOf("\"existed\":true", StringComparison.OrdinalIgnoreCase) >= 0;
+                    e.Kind = ExtractJsonStringField(line, "kind");
+                    e.Value = ExtractJsonStringField(line, "value");
+                    if (!string.IsNullOrEmpty(e.TweakId) && !string.IsNullOrEmpty(e.SubKey))
+                    {
+                        lock (SyncLock) { _baselineReg[e.CompositeKey()] = e; }
+                    }
+                }
+            }
+        }
+
+        private static string ExtractJsonStringField(string line, string fieldName)
+        {
+            string token = "\"" + fieldName + "\":\"";
+            int idx = line.IndexOf(token, StringComparison.Ordinal);
+            if (idx < 0) return string.Empty;
+            int start = idx + token.Length;
+            StringBuilder sb = new StringBuilder();
+            bool escaped = false;
+            for (int i = start; i < line.Length; i++)
+            {
+                char c = line[i];
+                if (escaped)
+                {
+                    switch (c)
+                    {
+                        case '\\': sb.Append('\\'); break;
+                        case '"': sb.Append('"'); break;
+                        case 'n': sb.Append('\n'); break;
+                        case 'r': sb.Append('\r'); break;
+                        case 't': sb.Append('\t'); break;
+                        default: sb.Append(c); break;
+                    }
+                    escaped = false;
+                }
+                else if (c == '\\')
+                {
+                    escaped = true;
+                }
+                else if (c == '"')
+                {
+                    break;
+                }
+                else
+                {
+                    sb.Append(c);
+                }
+            }
+            return sb.ToString();
+        }
+
+        private static string JsonEscape(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return string.Empty;
+            StringBuilder sb = new StringBuilder(s.Length + 8);
+            for (int i = 0; i < s.Length; i++)
+            {
+                char c = s[i];
+                switch (c)
+                {
+                    case '\\': sb.Append("\\\\"); break;
+                    case '"': sb.Append("\\\""); break;
+                    case '\r': sb.Append("\\r"); break;
+                    case '\n': sb.Append("\\n"); break;
+                    case '\t': sb.Append("\\t"); break;
+                    default:
+                        if (c >= 32) sb.Append(c);
+                        break;
+                }
+            }
+            return sb.ToString();
         }
     }
 
@@ -277,7 +809,45 @@ namespace EmrTweak
             }
         }
 
-        public static void WriteRegDword(RegistryHive hive, string subKey, string valueName, int value)
+        public static string ReadRegSerialized(RegistryHive hive, string subKey, string valueName, out bool existed, out RegistryValueKind kind)
+        {
+            existed = false;
+            kind = RegistryValueKind.String;
+            try
+            {
+                using (RegistryKey baseKey = RegistryKey.OpenBaseKey(hive, GetRegistryView()))
+                using (RegistryKey key = baseKey.OpenSubKey(subKey, false))
+                {
+                    if (key == null)
+                    {
+                        return string.Empty;
+                    }
+                    object val = key.GetValue(valueName, null, RegistryValueOptions.DoNotExpandEnvironmentNames);
+                    if (val == null)
+                    {
+                        return string.Empty;
+                    }
+                    existed = true;
+                    kind = key.GetValueKind(valueName);
+                    if (kind == RegistryValueKind.Binary && val is byte[])
+                    {
+                        return Convert.ToBase64String((byte[])val);
+                    }
+                    if (kind == RegistryValueKind.MultiString && val is string[])
+                    {
+                        return string.Join("\u001F", (string[])val);
+                    }
+                    return Convert.ToString(val, CultureInfo.InvariantCulture);
+                }
+            }
+            catch
+            {
+                existed = false;
+                return string.Empty;
+            }
+        }
+
+        public static void WriteRegSerializedRaw(RegistryHive hive, string subKey, string valueName, RegistryValueKind kind, string serialized)
         {
             using (RegistryKey baseKey = RegistryKey.OpenBaseKey(hive, GetRegistryView()))
             using (RegistryKey key = baseKey.CreateSubKey(subKey))
@@ -286,24 +856,40 @@ namespace EmrTweak
                 {
                     throw new InvalidOperationException("Registry key could not be opened: " + subKey);
                 }
-                key.SetValue(valueName, value, RegistryValueKind.DWord);
-            }
-        }
-
-        public static void WriteRegString(RegistryHive hive, string subKey, string valueName, string value)
-        {
-            using (RegistryKey baseKey = RegistryKey.OpenBaseKey(hive, GetRegistryView()))
-            using (RegistryKey key = baseKey.CreateSubKey(subKey))
-            {
-                if (key == null)
+                if (kind == RegistryValueKind.DWord)
                 {
-                    throw new InvalidOperationException("Registry key could not be opened: " + subKey);
+                    int iv;
+                    if (!int.TryParse(serialized, NumberStyles.Integer, CultureInfo.InvariantCulture, out iv)) iv = 0;
+                    key.SetValue(valueName, iv, RegistryValueKind.DWord);
                 }
-                key.SetValue(valueName, value == null ? string.Empty : value, RegistryValueKind.String);
+                else if (kind == RegistryValueKind.QWord)
+                {
+                    long lv;
+                    if (!long.TryParse(serialized, NumberStyles.Integer, CultureInfo.InvariantCulture, out lv)) lv = 0L;
+                    key.SetValue(valueName, lv, RegistryValueKind.QWord);
+                }
+                else if (kind == RegistryValueKind.Binary)
+                {
+                    byte[] bytes = string.IsNullOrEmpty(serialized) ? new byte[0] : Convert.FromBase64String(serialized);
+                    key.SetValue(valueName, bytes, RegistryValueKind.Binary);
+                }
+                else if (kind == RegistryValueKind.MultiString)
+                {
+                    string[] arr = string.IsNullOrEmpty(serialized) ? new string[0] : serialized.Split('\u001F');
+                    key.SetValue(valueName, arr, RegistryValueKind.MultiString);
+                }
+                else if (kind == RegistryValueKind.ExpandString)
+                {
+                    key.SetValue(valueName, serialized == null ? string.Empty : serialized, RegistryValueKind.ExpandString);
+                }
+                else
+                {
+                    key.SetValue(valueName, serialized == null ? string.Empty : serialized, RegistryValueKind.String);
+                }
             }
         }
 
-        public static void DeleteRegValue(RegistryHive hive, string subKey, string valueName)
+        public static void DeleteRegValueRaw(RegistryHive hive, string subKey, string valueName)
         {
             try
             {
@@ -319,6 +905,40 @@ namespace EmrTweak
             catch
             {
             }
+        }
+
+        public static void WriteRegDword(RegistryHive hive, string subKey, string valueName, int value)
+        {
+            SnapshotManager.RecordRegistryBeforeChange(hive, subKey, valueName);
+            using (RegistryKey baseKey = RegistryKey.OpenBaseKey(hive, GetRegistryView()))
+            using (RegistryKey key = baseKey.CreateSubKey(subKey))
+            {
+                if (key == null)
+                {
+                    throw new InvalidOperationException("Registry key could not be opened: " + subKey);
+                }
+                key.SetValue(valueName, value, RegistryValueKind.DWord);
+            }
+        }
+
+        public static void WriteRegString(RegistryHive hive, string subKey, string valueName, string value)
+        {
+            SnapshotManager.RecordRegistryBeforeChange(hive, subKey, valueName);
+            using (RegistryKey baseKey = RegistryKey.OpenBaseKey(hive, GetRegistryView()))
+            using (RegistryKey key = baseKey.CreateSubKey(subKey))
+            {
+                if (key == null)
+                {
+                    throw new InvalidOperationException("Registry key could not be opened: " + subKey);
+                }
+                key.SetValue(valueName, value == null ? string.Empty : value, RegistryValueKind.String);
+            }
+        }
+
+        public static void DeleteRegValue(RegistryHive hive, string subKey, string valueName)
+        {
+            SnapshotManager.RecordRegistryBeforeChange(hive, subKey, valueName);
+            DeleteRegValueRaw(hive, subKey, valueName);
         }
 
         public static void DeleteRegTree(RegistryHive hive, string subKey)
@@ -394,8 +1014,44 @@ namespace EmrTweak
             return true;
         }
 
+        private static Encoding GetSystemOemEncoding()
+        {
+            try
+            {
+                return Encoding.GetEncoding(CultureInfo.CurrentCulture.TextInfo.OEMCodePage);
+            }
+            catch
+            {
+                return Encoding.Default;
+            }
+        }
+
+        public static string EscapePowerShellSingleQuoted(string value)
+        {
+            if (value == null) return "''";
+            return "'" + value.Replace("'", "''") + "'";
+        }
+
+        public static string RunPowerShellEncoded(string script, out int exitCode, int timeoutMs)
+        {
+            byte[] bytes = Encoding.Unicode.GetBytes(script == null ? string.Empty : script);
+            string encoded = Convert.ToBase64String(bytes);
+            return RunProcess("powershell.exe", "-NoProfile -ExecutionPolicy Bypass -EncodedCommand " + encoded, out exitCode, timeoutMs);
+        }
+
+        public static string RunPowerShellEncoded(string script, out int exitCode)
+        {
+            return RunPowerShellEncoded(script, out exitCode, 35000);
+        }
+
         public static string RunProcess(string fileName, string arguments, out int exitCode)
         {
+            return RunProcess(fileName, arguments, out exitCode, 35000);
+        }
+
+        public static string RunProcess(string fileName, string arguments, out int exitCode, int timeoutMs)
+        {
+            Encoding oem = GetSystemOemEncoding();
             ProcessStartInfo psi = new ProcessStartInfo();
             psi.FileName = fileName;
             psi.Arguments = arguments;
@@ -403,15 +1059,86 @@ namespace EmrTweak
             psi.RedirectStandardOutput = true;
             psi.RedirectStandardError = true;
             psi.CreateNoWindow = true;
-            psi.StandardOutputEncoding = Encoding.UTF8;
-            psi.StandardErrorEncoding = Encoding.UTF8;
+            psi.StandardOutputEncoding = oem;
+            psi.StandardErrorEncoding = oem;
 
-            using (Process proc = Process.Start(psi))
+            StringBuilder stdoutSb = new StringBuilder();
+            StringBuilder stderrSb = new StringBuilder();
+            ManualResetEventSlim outDone = new ManualResetEventSlim(false);
+            ManualResetEventSlim errDone = new ManualResetEventSlim(false);
+
+            using (Process proc = new Process())
             {
-                string stdout = proc.StandardOutput.ReadToEnd();
-                string stderr = proc.StandardError.ReadToEnd();
-                proc.WaitForExit(35000);
+                proc.StartInfo = psi;
+                proc.OutputDataReceived += (s, e) =>
+                {
+                    if (e.Data == null)
+                    {
+                        outDone.Set();
+                    }
+                    else
+                    {
+                        lock (stdoutSb)
+                        {
+                            if (stdoutSb.Length > 0) stdoutSb.AppendLine();
+                            stdoutSb.Append(e.Data);
+                        }
+                    }
+                };
+                proc.ErrorDataReceived += (s, e) =>
+                {
+                    if (e.Data == null)
+                    {
+                        errDone.Set();
+                    }
+                    else
+                    {
+                        lock (stderrSb)
+                        {
+                            if (stderrSb.Length > 0) stderrSb.AppendLine();
+                            stderrSb.Append(e.Data);
+                        }
+                    }
+                };
+
+                proc.Start();
+                proc.BeginOutputReadLine();
+                proc.BeginErrorReadLine();
+
+                bool exited = proc.WaitForExit(timeoutMs);
+                if (!exited)
+                {
+                    try
+                    {
+                        if (!proc.HasExited)
+                        {
+                            proc.Kill();
+                        }
+                    }
+                    catch
+                    {
+                    }
+                    exitCode = -1;
+                    outDone.Wait(500);
+                    errDone.Wait(500);
+                    outDone.Dispose();
+                    errDone.Dispose();
+                    string partialOut;
+                    lock (stdoutSb) { partialOut = stdoutSb.ToString().Trim(); }
+                    return string.IsNullOrEmpty(partialOut) ? "Process timed out." : partialOut;
+                }
+
+                outDone.Wait(2000);
+                errDone.Wait(2000);
                 exitCode = proc.ExitCode;
+                outDone.Dispose();
+                errDone.Dispose();
+
+                string stdout;
+                string stderr;
+                lock (stdoutSb) { stdout = stdoutSb.ToString(); }
+                lock (stderrSb) { stderr = stderrSb.ToString(); }
+
                 if (!string.IsNullOrEmpty(stderr))
                 {
                     return (stdout + "\n" + stderr).Trim();
@@ -821,10 +1548,41 @@ namespace EmrTweak
             try
             {
                 int exitCode;
-                string netshOut = RunProcess("netsh.exe", "int tcp show global", out exitCode);
-                if (exitCode == 0)
+                string psScript =
+                    "$rss = ''; $at = ''; $ecn = ''; " +
+                    "try { $o = Get-NetOffloadGlobalSetting -ErrorAction Stop; $rss = [string]$o.ReceiveSideScaling } catch {} " +
+                    "try { $t = Get-NetTCPSetting -SettingName Internet -ErrorAction Stop | Select-Object -First 1; $at = [string]$t.AutoTuningLevelLocal; $ecn = [string]$t.EcnCapability } catch {} " +
+                    "Write-Output ('RSS=' + $rss); Write-Output ('AUTOTUNE=' + $at); Write-Output ('ECN=' + $ecn)";
+                string tcpOut = RunPowerShellEncoded(psScript, out exitCode, 12000);
+                if (!string.IsNullOrEmpty(tcpOut))
                 {
-                    ctx.NetshTcpGlobalRaw = netshOut;
+                    ctx.NetshTcpGlobalRaw = tcpOut;
+                    string[] lines = tcpOut.Split(new char[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+                    foreach (string line in lines)
+                    {
+                        if (line.StartsWith("RSS=", StringComparison.OrdinalIgnoreCase))
+                        {
+                            string v = line.Substring(4).Trim().ToLowerInvariant();
+                            if (v == "enabled" || v == "true" || v == "1") ctx.TcpRssEnabled = true;
+                            else if (v == "disabled" || v == "false" || v == "0") ctx.TcpRssEnabled = false;
+                        }
+                        else if (line.StartsWith("AUTOTUNE=", StringComparison.OrdinalIgnoreCase))
+                        {
+                            ctx.TcpAutoTuningLevel = line.Substring(9).Trim().ToLowerInvariant();
+                        }
+                        else if (line.StartsWith("ECN=", StringComparison.OrdinalIgnoreCase))
+                        {
+                            ctx.TcpEcnCapability = line.Substring(4).Trim().ToLowerInvariant();
+                        }
+                    }
+                }
+                if (ctx.TcpRssEnabled == null)
+                {
+                    int? regRss = ReadRegInt(RegistryHive.LocalMachine, @"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters", "EnableRSS");
+                    if (regRss != null)
+                    {
+                        ctx.TcpRssEnabled = regRss.Value != 0;
+                    }
                 }
             }
             catch
@@ -1157,8 +1915,10 @@ namespace EmrTweak
         public static ActionResult CreateRestorePoint(string description)
         {
             int exitCode;
-            string script = string.Format("Enable-ComputerRestore -Drive \"$env:SystemDrive\\\" -ErrorAction SilentlyContinue; Checkpoint-Computer -Description '{0}' -RestorePointType 'MODIFY_SETTINGS'", description.Replace("'", ""));
-            string output = RunProcess("powershell.exe", "-NoProfile -ExecutionPolicy Bypass -Command \"" + script + "\"", out exitCode);
+            string safeDesc = EscapePowerShellSingleQuoted(description);
+            string script = "Enable-ComputerRestore -Drive ($env:SystemDrive + '\\') -ErrorAction SilentlyContinue; " +
+                            "Checkpoint-Computer -Description " + safeDesc + " -RestorePointType 'MODIFY_SETTINGS'";
+            string output = RunPowerShellEncoded(script, out exitCode, 60000);
             if (exitCode == 0)
             {
                 return new ActionResult(
@@ -1222,28 +1982,6 @@ namespace EmrTweak
             AddServiceAndSecurityTweaks(list);
 
             return list;
-        }
-
-        private static bool NetshLineContains(SystemContext ctx, string labelPrefix, string expectedValue)
-        {
-            if (ctx == null || string.IsNullOrEmpty(ctx.NetshTcpGlobalRaw))
-            {
-                return false;
-            }
-            string[] lines = ctx.NetshTcpGlobalRaw.Split(new char[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
-            foreach (string line in lines)
-            {
-                if (line.IndexOf(labelPrefix, StringComparison.OrdinalIgnoreCase) >= 0)
-                {
-                    int colonIdx = line.IndexOf(':');
-                    if (colonIdx >= 0)
-                    {
-                        string val = line.Substring(colonIdx + 1).Trim();
-                        return string.Equals(val, expectedValue, StringComparison.OrdinalIgnoreCase);
-                    }
-                }
-            }
-            return false;
         }
 
         private static void AddNetworkTweaks(List<TweakDefinition> list)
@@ -1447,22 +2185,34 @@ namespace EmrTweak
                 Risk = RiskLevel.Safe,
                 DescriptionTr = "Gelen ağ trafiğini tek bir CPU çekirdeği yerine tüm uygun işlemci çekirdeklerine dağıtarak yoğun ağ trafiğinde darboğazı önler.",
                 DescriptionEn = "Distributes incoming network processing across multiple CPU cores to prevent single-core bottlenecks.",
-                TechnicalDetails = "netsh int tcp set global rss=enabled + Enable-NetAdapterRss",
+                TechnicalDetails = "netsh int tcp set global rss=enabled + Enable-NetAdapterRss (EncodedCommand)",
                 RequiresReboot = false,
                 RequiresAdmin = true,
                 CheckState = ctx =>
                 {
-                    if (string.IsNullOrEmpty(ctx.NetshTcpGlobalRaw)) return TweakState.Unknown;
-                    return NetshLineContains(ctx, "Receive-Side Scaling", "enabled") ? TweakState.Applied : TweakState.Default;
+                    if (ctx != null && ctx.TcpRssEnabled.HasValue)
+                    {
+                        return ctx.TcpRssEnabled.Value ? TweakState.Applied : TweakState.Default;
+                    }
+                    int? regRss = SystemEngine.ReadRegInt(RegistryHive.LocalMachine, @"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters", "EnableRSS");
+                    if (regRss != null)
+                    {
+                        return regRss.Value != 0 ? TweakState.Applied : TweakState.Default;
+                    }
+                    return TweakState.Unknown;
                 },
                 Apply = ctx =>
                 {
+                    string priorRss = (ctx != null && ctx.TcpRssEnabled.HasValue && !ctx.TcpRssEnabled.Value) ? "disabled" : "enabled";
+                    SnapshotManager.SaveStateBaseline("net_rss_global", priorRss);
+
                     int code;
                     string outStr = SystemEngine.RunProcess("netsh.exe", "int tcp set global rss=enabled", out code);
-                    if (!string.IsNullOrEmpty(ctx.ActiveAdapterName) && ctx.ActiveAdapterName != "-")
+                    if (ctx != null && !string.IsNullOrEmpty(ctx.ActiveAdapterName) && ctx.ActiveAdapterName != "-")
                     {
                         int psCode;
-                        SystemEngine.RunProcess("powershell.exe", string.Format("-NoProfile -Command \"Enable-NetAdapterRss -Name '{0}' -ErrorAction SilentlyContinue\"", ctx.ActiveAdapterName.Replace("'", "")), out psCode);
+                        string psScript = "Enable-NetAdapterRss -Name " + SystemEngine.EscapePowerShellSingleQuoted(ctx.ActiveAdapterName) + " -ErrorAction SilentlyContinue";
+                        SystemEngine.RunPowerShellEncoded(psScript, out psCode, 15000);
                     }
                     return code == 0
                         ? new ActionResult(true, "Receive Side Scaling (RSS) etkinleştirildi.", "Receive Side Scaling (RSS) enabled.")
@@ -1470,9 +2220,21 @@ namespace EmrTweak
                 },
                 Revert = ctx =>
                 {
+                    string savedState = SnapshotManager.GetStateBaseline("net_rss_global");
+                    string targetState = string.Equals(savedState, "disabled", StringComparison.OrdinalIgnoreCase) ? "disabled" : "enabled";
                     int code;
-                    SystemEngine.RunProcess("netsh.exe", "int tcp set global rss=disabled", out code);
-                    return new ActionResult(code == 0, code == 0 ? "RSS devre dışı bırakıldı." : "RSS geri alınamadı.", code == 0 ? "RSS disabled." : "Failed to disable RSS.");
+                    SystemEngine.RunProcess("netsh.exe", "int tcp set global rss=" + targetState, out code);
+                    if (targetState == "enabled" && ctx != null && !string.IsNullOrEmpty(ctx.ActiveAdapterName) && ctx.ActiveAdapterName != "-")
+                    {
+                        int psCode;
+                        string psScript = "Enable-NetAdapterRss -Name " + SystemEngine.EscapePowerShellSingleQuoted(ctx.ActiveAdapterName) + " -ErrorAction SilentlyContinue";
+                        SystemEngine.RunPowerShellEncoded(psScript, out psCode, 15000);
+                    }
+                    return new ActionResult(
+                        code == 0,
+                        code == 0 ? string.Format("RSS yedeklenen varsayılan duruma ({0}) geri alındı.", targetState) : "RSS geri alınamadı.",
+                        code == 0 ? string.Format("RSS restored to backed-up default state ({0}).", targetState) : "Failed to restore RSS."
+                    );
                 }
             });
 
@@ -1491,15 +2253,23 @@ namespace EmrTweak
                 RequiresAdmin = true,
                 CheckState = ctx =>
                 {
-                    if (string.IsNullOrEmpty(ctx.NetshTcpGlobalRaw)) return TweakState.Unknown;
-                    bool autoNormal = NetshLineContains(ctx, "Auto-Tuning Level", "normal");
-                    bool ecnDisabled = NetshLineContains(ctx, "ECN Capability", "disabled");
+                    if (ctx == null || (string.IsNullOrEmpty(ctx.TcpAutoTuningLevel) && string.IsNullOrEmpty(ctx.TcpEcnCapability)))
+                    {
+                        return TweakState.Unknown;
+                    }
+                    bool autoNormal = string.Equals(ctx.TcpAutoTuningLevel, "normal", StringComparison.OrdinalIgnoreCase);
+                    bool ecnDisabled = string.Equals(ctx.TcpEcnCapability, "disabled", StringComparison.OrdinalIgnoreCase);
                     if (autoNormal && ecnDisabled) return TweakState.Applied;
                     if (autoNormal || ecnDisabled) return TweakState.Partial;
                     return TweakState.Default;
                 },
                 Apply = ctx =>
                 {
+                    if (ctx != null)
+                    {
+                        SnapshotManager.SaveStateBaseline("net_autotune_level", string.IsNullOrEmpty(ctx.TcpAutoTuningLevel) ? "normal" : ctx.TcpAutoTuningLevel);
+                        SnapshotManager.SaveStateBaseline("net_ecn_cap", string.IsNullOrEmpty(ctx.TcpEcnCapability) ? "default" : ctx.TcpEcnCapability);
+                    }
                     int c1;
                     int c2;
                     string o1 = SystemEngine.RunProcess("netsh.exe", "int tcp set global autotuninglevel=normal", out c1);
@@ -1511,10 +2281,14 @@ namespace EmrTweak
                 },
                 Revert = ctx =>
                 {
+                    string savedAuto = SnapshotManager.GetStateBaseline("net_autotune_level");
+                    string savedEcn = SnapshotManager.GetStateBaseline("net_ecn_cap");
+                    if (string.IsNullOrEmpty(savedAuto)) savedAuto = "normal";
+                    if (string.IsNullOrEmpty(savedEcn)) savedEcn = "default";
                     int c1;
                     int c2;
-                    SystemEngine.RunProcess("netsh.exe", "int tcp set global autotuninglevel=normal", out c1);
-                    SystemEngine.RunProcess("netsh.exe", "int tcp set global ecncapability=default", out c2);
+                    SystemEngine.RunProcess("netsh.exe", "int tcp set global autotuninglevel=" + savedAuto, out c1);
+                    SystemEngine.RunProcess("netsh.exe", "int tcp set global ecncapability=" + savedEcn, out c2);
                     return new ActionResult(true, "TCP global parametreleri varsayılan duruma çekildi.", "TCP global parameters restored to defaults.");
                 }
             });
@@ -2722,32 +3496,39 @@ namespace EmrTweak
                 Risk = RiskLevel.Safe,
                 DescriptionTr = "Oyun sırasında 5 kez Shift'e basıldığında çıkan Yapışkan Tuşlar penceresini ve filtre/geçiş tuşu kısayollarını kapatır.",
                 DescriptionEn = "Prevents the Sticky Keys popup when pressing Shift 5 times during gaming.",
-                TechnicalDetails = @"HKCU\Control Panel\Accessibility\{StickyKeys,ToggleKeys,Keyboard Response} -> Flags = 0",
+                TechnicalDetails = @"HKCU\Control Panel\Accessibility\{StickyKeys,ToggleKeys,Keyboard Response,MouseKeys,HighContrast} -> Flags = ""0"" (REG_SZ)",
                 RequiresReboot = false,
                 RequiresAdmin = false,
                 CheckState = ctx =>
                 {
-                    int? s = SystemEngine.ReadRegInt(RegistryHive.CurrentUser, @"Control Panel\Accessibility\StickyKeys", "Flags");
-                    int? t = SystemEngine.ReadRegInt(RegistryHive.CurrentUser, @"Control Panel\Accessibility\ToggleKeys", "Flags");
-                    if (s == 0 && t == 0) return TweakState.Applied;
-                    if (s == 0 || t == 0) return TweakState.Partial;
+                    string s = SystemEngine.ReadRegString(RegistryHive.CurrentUser, @"Control Panel\Accessibility\StickyKeys", "Flags");
+                    string t = SystemEngine.ReadRegString(RegistryHive.CurrentUser, @"Control Panel\Accessibility\ToggleKeys", "Flags");
+                    if (s == "0" && t == "0") return TweakState.Applied;
+                    if (s == "0" || t == "0") return TweakState.Partial;
                     return TweakState.Default;
                 },
                 Apply = ctx =>
                 {
-                    SystemEngine.WriteRegDword(RegistryHive.CurrentUser, @"Control Panel\Accessibility\StickyKeys", "Flags", 0);
-                    SystemEngine.WriteRegDword(RegistryHive.CurrentUser, @"Control Panel\Accessibility\ToggleKeys", "Flags", 0);
-                    SystemEngine.WriteRegDword(RegistryHive.CurrentUser, @"Control Panel\Accessibility\Keyboard Response", "Flags", 0);
-                    SystemEngine.WriteRegDword(RegistryHive.CurrentUser, @"Control Panel\Accessibility\MouseKeys", "Flags", 0);
-                    SystemEngine.WriteRegDword(RegistryHive.CurrentUser, @"Control Panel\Accessibility\HighContrast", "Flags", 0);
-                    return new ActionResult(true, "Yapışkan tuşlar ve erişilebilirlik kısayolları kapatıldı.", "Sticky Keys and accessibility hotkeys disabled.");
+                    SystemEngine.WriteRegString(RegistryHive.CurrentUser, @"Control Panel\Accessibility\StickyKeys", "Flags", "0");
+                    SystemEngine.WriteRegString(RegistryHive.CurrentUser, @"Control Panel\Accessibility\ToggleKeys", "Flags", "0");
+                    SystemEngine.WriteRegString(RegistryHive.CurrentUser, @"Control Panel\Accessibility\Keyboard Response", "Flags", "0");
+                    SystemEngine.WriteRegString(RegistryHive.CurrentUser, @"Control Panel\Accessibility\MouseKeys", "Flags", "0");
+                    SystemEngine.WriteRegString(RegistryHive.CurrentUser, @"Control Panel\Accessibility\HighContrast", "Flags", "0");
+                    return new ActionResult(true, "Yapışkan tuşlar ve erişilebilirlik kısayolları kapatıldı (REG_SZ).", "Sticky Keys and accessibility hotkeys disabled (REG_SZ).");
                 },
                 Revert = ctx =>
                 {
+                    if (SnapshotManager.HasRegistryBaselineForTweak("ui_sticky_keys"))
+                    {
+                        SnapshotManager.RestoreTweakFromBaseline("ui_sticky_keys");
+                        return new ActionResult(true, "Tüm 5 erişilebilirlik anahtarı (REG_SZ) yedeklenen orijinal değerlere döndürüldü.", "All 5 accessibility keys (REG_SZ) restored from baseline snapshot.");
+                    }
                     SystemEngine.WriteRegString(RegistryHive.CurrentUser, @"Control Panel\Accessibility\StickyKeys", "Flags", "510");
                     SystemEngine.WriteRegString(RegistryHive.CurrentUser, @"Control Panel\Accessibility\ToggleKeys", "Flags", "62");
                     SystemEngine.WriteRegString(RegistryHive.CurrentUser, @"Control Panel\Accessibility\Keyboard Response", "Flags", "126");
-                    return new ActionResult(true, "Erişilebilirlik kısayolları varsayılana döndürüldü.", "Accessibility hotkeys restored to default.");
+                    SystemEngine.WriteRegString(RegistryHive.CurrentUser, @"Control Panel\Accessibility\MouseKeys", "Flags", "62");
+                    SystemEngine.WriteRegString(RegistryHive.CurrentUser, @"Control Panel\Accessibility\HighContrast", "Flags", "126");
+                    return new ActionResult(true, "Tüm 5 erişilebilirlik kısayolu (REG_SZ) varsayılana döndürüldü.", "All 5 accessibility hotkeys (REG_SZ) restored to defaults.");
                 }
             });
 
@@ -3457,9 +4238,16 @@ namespace EmrTweak
                 },
                 Revert = ctx =>
                 {
-                    SystemEngine.WriteRegDword(RegistryHive.LocalMachine, @"SYSTEM\CurrentControlSet\Control\DeviceGuard", "EnableVirtualizationBasedSecurity", 1);
-                    SystemEngine.WriteRegDword(RegistryHive.LocalMachine, @"SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity", "Enabled", 1);
-                    return new ActionResult(true, "VBS ve HVCI yeniden etkinleştirildi.", "VBS and HVCI re-enabled.");
+                    if (SnapshotManager.HasRegistryBaselineForTweak("sec_vbs"))
+                    {
+                        SnapshotManager.RestoreTweakFromBaseline("sec_vbs");
+                        return new ActionResult(true, "VBS ve HVCI kaydedilen orijinal sistem durumuna döndürüldü.", "VBS and HVCI restored to saved baseline state.");
+                    }
+                    return new ActionResult(
+                        true,
+                        "Önceden kaydedilmiş VBS yedeği bulunamadı; sistem güvenliği için VBS zorla etkinleştirilmedi (mevcut durum korundu).",
+                        "No prior VBS baseline snapshot found; VBS was not force-enabled (existing state preserved)."
+                    );
                 }
             });
 
@@ -3610,6 +4398,8 @@ namespace EmrTweak
 
     public sealed class MainWindow : Window
     {
+        public const string AppVersion = "2.0.0";
+
         private static readonly Brush BgCanvas = FreezeBrush("#0D1117");
         private static readonly Brush BgSurface = FreezeBrush("#161B22");
         private static readonly Brush BgInteractive = FreezeBrush("#1F2631");
@@ -3675,6 +4465,19 @@ namespace EmrTweak
         private string _activeTab;
         private string _searchQuery;
 
+        private SystemMetricsSnapshot _beforeSnapshot;
+        private SystemMetricsSnapshot _afterSnapshot;
+        private List<DnsBenchmarkResult> _dnsBenchResults;
+        private double _bestDnsMs;
+        private string _bestDnsName;
+        private List<CleanupCategory> _cleanupCategories;
+        private HashSet<string> _selectedCleanupIds;
+        private List<StartupItem> _startupItems;
+        private List<BloatAppItem> _bloatItems;
+        private string _latestReleaseTag;
+        private string _latestReleaseUrl;
+        private bool _isBusy;
+
         private TextBlock _brandSubText;
         private StackPanel _contentHost;
         private TextBox _searchBox;
@@ -3686,6 +4489,9 @@ namespace EmrTweak
         private TextBlock _adminBadgeText;
         private Button _elevateBtn;
         private TextBlock _sidebarStatsText;
+        private Border _busyBar;
+        private TextBlock _busyText;
+        private Button _updateBtn;
 
         private Button _langBtn;
         private Button _refreshBtn;
@@ -3701,9 +4507,22 @@ namespace EmrTweak
             _lang = SystemEngine.LoadSavedLanguage();
             _activeTab = "overview";
             _searchQuery = string.Empty;
+            _dnsBenchResults = new List<DnsBenchmarkResult>();
+            _bestDnsMs = 0;
+            _bestDnsName = "-";
+            _cleanupCategories = new List<CleanupCategory>();
+            _selectedCleanupIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            _startupItems = new List<StartupItem>();
+            _bloatItems = new List<BloatAppItem>();
+            _latestReleaseTag = string.Empty;
+            _latestReleaseUrl = string.Empty;
+            _isBusy = false;
 
-            Width = 1280;
-            Height = 820;
+            _ctx = new SystemContext();
+            _ctx.IsAdmin = SystemEngine.IsAdministrator();
+
+            Width = 1320;
+            Height = 840;
             MinWidth = 1040;
             MinHeight = 680;
             WindowStartupLocation = WindowStartupLocation.CenterScreen;
@@ -3713,10 +4532,18 @@ namespace EmrTweak
 
             BuildShell();
             ApplyChromeTranslations();
-            RefreshSystemState();
+            UpdateSidebarStats();
+            RenderActiveView();
+
+            Loaded += (s, e) =>
+            {
+                RefreshSystemStateAsync(true);
+                CheckForUpdatesAsync();
+            };
+
             Log(L(
-                "EMR Tweak başlatıldı. " + _allTweaks.Count + " yerel sistem ve ağ ayarı hazır.",
-                "EMR Tweak initialized. " + _allTweaks.Count + " native system and network tweaks ready."
+                "EMR Tweak v" + AppVersion + " başlatıldı. " + _allTweaks.Count + " yerel sistem ve ağ ayarı hazır.",
+                "EMR Tweak v" + AppVersion + " initialized. " + _allTweaks.Count + " native system and network tweaks ready."
             ));
         }
 
@@ -3826,6 +4653,7 @@ namespace EmrTweak
             AddNavButton(navPanel, "interface");
             AddNavButton(navPanel, "privacy");
             AddNavButton(navPanel, "services");
+            AddNavButton(navPanel, "cleanup");
             AddNavButton(navPanel, "tools");
 
             sideDock.Children.Add(sideTop);
@@ -3834,6 +4662,7 @@ namespace EmrTweak
             sidebar.Child = sideDock;
 
             Grid rightGrid = new Grid();
+            rightGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             rightGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             rightGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
             rightGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(155) });
@@ -3894,6 +4723,23 @@ namespace EmrTweak
             StackPanel topActions = new StackPanel { Orientation = Orientation.Horizontal };
             Grid.SetColumn(topActions, 1);
 
+            _updateBtn = CreateActionButton("", true);
+            _updateBtn.Margin = new Thickness(0, 0, 8, 0);
+            _updateBtn.Visibility = Visibility.Collapsed;
+            _updateBtn.Click += (s, e) =>
+            {
+                if (!string.IsNullOrEmpty(_latestReleaseUrl))
+                {
+                    try
+                    {
+                        Process.Start(new ProcessStartInfo(_latestReleaseUrl) { UseShellExecute = true });
+                    }
+                    catch
+                    {
+                    }
+                }
+            };
+
             _langBtn = CreateActionButton("", false);
             _langBtn.Margin = new Thickness(0, 0, 8, 0);
             _langBtn.Click += (s, e) =>
@@ -3905,8 +4751,7 @@ namespace EmrTweak
             _refreshBtn.Margin = new Thickness(0, 0, 8, 0);
             _refreshBtn.Click += (s, e) =>
             {
-                RefreshSystemState();
-                Log(L("Sistem ve kayıt defteri durumları yenilendi.", "System and registry states refreshed."));
+                RefreshSystemStateAsync(false);
             };
 
             _restorePtBtn = CreateActionButton("", false);
@@ -3918,22 +4763,34 @@ namespace EmrTweak
                     Log(L("HATA: Geri yükleme noktası oluşturmak için Yönetici yetkisi gerekir.", "ERROR: Administrator rights are required to create a restore point."));
                     return;
                 }
-                Log(L("Sistem Geri Yükleme Noktası oluşturuluyor...", "Creating System Restore Point..."));
-                ActionResult res = SystemEngine.CreateRestorePoint("EMR Tweak Backup");
-                Log(res.GetMessage(_lang));
+                RunBackgroundWork(
+                    L("Sistem Geri Yükleme Noktası oluşturuluyor...", "Creating System Restore Point..."),
+                    () => SystemEngine.CreateRestorePoint("EMR Tweak v" + AppVersion + " Backup"),
+                    res =>
+                    {
+                        Log(res.GetMessage(_lang));
+                    }
+                );
             };
 
             _restartExpBtn = CreateActionButton("", false);
             _restartExpBtn.Margin = new Thickness(0, 0, 8, 0);
             _restartExpBtn.Click += (s, e) =>
             {
-                ActionResult res = SystemEngine.RestartExplorer();
-                Log(res.GetMessage(_lang));
+                RunBackgroundWork(
+                    L("Explorer yeniden başlatılıyor...", "Restarting Explorer..."),
+                    () => SystemEngine.RestartExplorer(),
+                    res =>
+                    {
+                        Log(res.GetMessage(_lang));
+                    }
+                );
             };
 
             _exportBtn = CreateActionButton("", true);
             _exportBtn.Click += (s, e) => ExportReport();
 
+            topActions.Children.Add(_updateBtn);
             topActions.Children.Add(_langBtn);
             topActions.Children.Add(_refreshBtn);
             topActions.Children.Add(_restorePtBtn);
@@ -3944,13 +4801,45 @@ namespace EmrTweak
             topGrid.Children.Add(topActions);
             topBar.Child = topGrid;
 
+            _busyBar = new Border
+            {
+                Background = AppliedBg,
+                BorderBrush = AccentPrimary,
+                BorderThickness = new Thickness(0, 0, 0, 1),
+                Padding = new Thickness(20, 6, 20, 6),
+                Visibility = Visibility.Collapsed
+            };
+            Grid.SetRow(_busyBar, 1);
+            StackPanel busySp = new StackPanel { Orientation = Orientation.Horizontal };
+            ProgressBar pb = new ProgressBar
+            {
+                IsIndeterminate = true,
+                Width = 90,
+                Height = 6,
+                Foreground = AccentPrimary,
+                Background = BgCanvas,
+                BorderThickness = new Thickness(0),
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, 0, 12, 0)
+            };
+            _busyText = new TextBlock
+            {
+                FontSize = 12,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = AppliedFg,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            busySp.Children.Add(pb);
+            busySp.Children.Add(_busyText);
+            _busyBar.Child = busySp;
+
             ScrollViewer scroller = new ScrollViewer
             {
                 VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
                 HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
                 Padding = new Thickness(24, 20, 24, 24)
             };
-            Grid.SetRow(scroller, 1);
+            Grid.SetRow(scroller, 2);
             _contentHost = new StackPanel();
             scroller.Content = _contentHost;
 
@@ -3961,7 +4850,7 @@ namespace EmrTweak
                 BorderThickness = new Thickness(0, 1, 0, 0),
                 Padding = new Thickness(16, 10, 16, 10)
             };
-            Grid.SetRow(logContainer, 2);
+            Grid.SetRow(logContainer, 3);
 
             DockPanel logDock = new DockPanel();
             DockPanel logHeader = new DockPanel { Margin = new Thickness(0, 0, 0, 6) };
@@ -4002,6 +4891,7 @@ namespace EmrTweak
             logContainer.Child = logDock;
 
             rightGrid.Children.Add(topBar);
+            rightGrid.Children.Add(_busyBar);
             rightGrid.Children.Add(scroller);
             rightGrid.Children.Add(logContainer);
 
@@ -4054,8 +4944,8 @@ namespace EmrTweak
 
         private void ApplyChromeTranslations()
         {
-            Title = L("EMR Tweak — Windows & Ağ Optimizasyon Stüdyosu", "EMR Tweak — Windows & Network Optimization Studio");
-            _brandSubText.Text = L("Windows & Ağ Optimizasyonu", "Windows & Network Optimization");
+            Title = L("EMR Tweak v" + AppVersion + " — Windows & Ağ Optimizasyon Stüdyosu", "EMR Tweak v" + AppVersion + " — Windows & Network Optimization Studio");
+            _brandSubText.Text = L("v" + AppVersion + " • Windows & Ağ Optimizasyonu", "v" + AppVersion + " • Windows & Network Optimization");
             _elevateBtn.Content = L("Yönetici Olarak Yeniden Başlat", "Restart as Administrator");
             _searchPlaceholder.Text = L(
                 "Tüm ayarlarda ara (örn: nagle, dns, copilot, vbs, sağ tık)...",
@@ -4068,6 +4958,10 @@ namespace EmrTweak
             _exportBtn.Content = L("Rapor Dışa Aktar", "Export Report");
             _logTitle.Text = L("İŞLEM GÜNLÜĞÜ (CANLI KONSOL)", "OPERATION LOG (LIVE CONSOLE)");
             _clearLogBtn.Content = L("Temizle", "Clear");
+            if (!string.IsNullOrEmpty(_latestReleaseTag))
+            {
+                _updateBtn.Content = string.Format(L("Yeni Sürüm: {0}", "Update: {0}"), _latestReleaseTag);
+            }
 
             foreach (Button btn in _navButtons)
             {
@@ -4080,6 +4974,7 @@ namespace EmrTweak
                     case "interface": btn.Content = L("Windows & Arayüz", "Windows & Interface"); break;
                     case "privacy": btn.Content = L("Gizlilik & Telemetri", "Privacy & Telemetry"); break;
                     case "services": btn.Content = L("Servisler & Güvenlik", "Services & Security"); break;
+                    case "cleanup": btn.Content = L("Temizlik & Başlangıç", "Cleanup & Startup"); break;
                     case "tools": btn.Content = L("Sistem Araçları & Onarım", "System Tools & Repair"); break;
                 }
             }
@@ -4143,7 +5038,7 @@ namespace EmrTweak
 
         internal int VerifyAllTabsRenderAndBilingual()
         {
-            string[] tabs = new string[] { "overview", "network", "performance", "interface", "privacy", "services", "tools" };
+            string[] tabs = new string[] { "overview", "network", "performance", "interface", "privacy", "services", "cleanup", "tools" };
             int renderedTabs = 0;
 
             UiLanguage[] langs = new UiLanguage[] { UiLanguage.TR, UiLanguage.EN };
@@ -4181,29 +5076,140 @@ namespace EmrTweak
             return renderedTabs;
         }
 
-        private void RefreshSystemState()
+        private void SetBusy(bool busy, string message)
         {
-            _ctx = SystemEngine.GatherSystemContext();
+            _isBusy = busy;
+            _busyBar.Visibility = busy ? Visibility.Visible : Visibility.Collapsed;
+            _busyText.Text = string.IsNullOrEmpty(message) ? string.Empty : message;
+        }
 
-            _stateCache.Clear();
-            foreach (TweakDefinition t in _allTweaks)
+        private void RunBackgroundWork<T>(string busyMessage, Func<T> work, Action<T> onCompleted)
+        {
+            if (_isBusy)
             {
-                TweakState st = TweakState.Unknown;
+                Log(L("Başka bir arka plan işlemi devam ediyor, lütfen bekleyin...", "Another background operation is in progress, please wait..."));
+                return;
+            }
+            SetBusy(true, busyMessage);
+            Task.Run(() =>
+            {
+                T result = default(T);
+                Exception error = null;
                 try
                 {
-                    st = t.CheckState(_ctx);
+                    result = work();
+                }
+                catch (Exception ex)
+                {
+                    error = ex;
+                }
+                Dispatcher.Invoke(new Action(() =>
+                {
+                    SetBusy(false, string.Empty);
+                    if (error != null)
+                    {
+                        Log(L("HATA: ", "ERROR: ") + error.Message);
+                    }
+                    else if (onCompleted != null)
+                    {
+                        onCompleted(result);
+                    }
+                }));
+            });
+        }
+
+        private void CheckForUpdatesAsync()
+        {
+            Task.Run(() =>
+            {
+                string tag;
+                string url;
+                string err;
+                bool hasUpdate = false;
+                try
+                {
+                    hasUpdate = UpdateChecker.CheckLatestRelease(AppVersion, out tag, out url, out err);
                 }
                 catch
                 {
-                    st = TweakState.Unknown;
+                    tag = string.Empty;
+                    url = string.Empty;
                 }
-                _stateCache[t.Id] = st;
-            }
+                if (hasUpdate && !string.IsNullOrEmpty(tag))
+                {
+                    Dispatcher.Invoke(new Action(() =>
+                    {
+                        _latestReleaseTag = tag;
+                        _latestReleaseUrl = url;
+                        _updateBtn.Content = string.Format(L("Yeni Sürüm: {0}", "Update: {0}"), tag);
+                        _updateBtn.Visibility = Visibility.Visible;
+                        Log(string.Format(L("Yeni EMR Tweak sürümü mevcut: {0}", "New EMR Tweak release available: {0}"), tag));
+                    }));
+                }
+            });
+        }
 
-            UpdateAdminBadge();
-            UpdateSidebarStats();
-            UpdateNavStyles();
-            RenderActiveView();
+        private void RefreshSystemStateAsync(bool captureBeforeMetrics)
+        {
+            SetBusy(true, L("Sistem, kayıt defteri ve ağ durumları taranıyor...", "Scanning system, registry, and network states..."));
+            Task.Run(() =>
+            {
+                SystemContext newCtx = SystemEngine.GatherSystemContext();
+                Dictionary<string, TweakState> newCache = new Dictionary<string, TweakState>();
+                foreach (TweakDefinition t in _allTweaks)
+                {
+                    TweakState st = TweakState.Unknown;
+                    try
+                    {
+                        st = t.CheckState(newCtx);
+                    }
+                    catch
+                    {
+                        st = TweakState.Unknown;
+                    }
+                    newCache[t.Id] = st;
+                }
+
+                SystemMetricsSnapshot initialSnap = null;
+                if (captureBeforeMetrics)
+                {
+                    try
+                    {
+                        initialSnap = SystemMetricsSnapshot.Capture(_bestDnsMs, _bestDnsName);
+                    }
+                    catch
+                    {
+                    }
+                }
+
+                Dispatcher.Invoke(new Action(() =>
+                {
+                    _ctx = newCtx;
+                    _stateCache.Clear();
+                    foreach (KeyValuePair<string, TweakState> kv in newCache)
+                    {
+                        _stateCache[kv.Key] = kv.Value;
+                    }
+                    if (captureBeforeMetrics && initialSnap != null && _beforeSnapshot == null)
+                    {
+                        _beforeSnapshot = initialSnap;
+                    }
+                    SetBusy(false, string.Empty);
+                    UpdateAdminBadge();
+                    UpdateSidebarStats();
+                    UpdateNavStyles();
+                    RenderActiveView();
+                    if (!captureBeforeMetrics)
+                    {
+                        Log(L("Sistem ve kayıt defteri durumları yenilendi.", "System and registry states refreshed."));
+                    }
+                }));
+            });
+        }
+
+        private void RefreshSystemState()
+        {
+            RefreshSystemStateAsync(false);
         }
 
         private void UpdateSidebarStats()
@@ -4269,6 +5275,9 @@ namespace EmrTweak
                         L("Arka plan Windows hizmetlerini yönetin ve VBS/Spectre gibi gelişmiş sistem güvenlik/performans dengesini ayarlayın.", "Manage background Windows services and advanced VBS/Spectre performance-security tradeoffs.")
                     );
                     break;
+                case "cleanup":
+                    RenderCleanupTab();
+                    break;
                 case "tools":
                     RenderToolsTab();
                     break;
@@ -4332,15 +5341,33 @@ namespace EmrTweak
 
             _contentHost.Children.Add(statsGrid);
 
+            RenderMetricsReportCard();
+
+            DockPanel profHeader = new DockPanel { Margin = new Thickness(0, 0, 0, 12) };
+            StackPanel profActions = new StackPanel { Orientation = Orientation.Horizontal };
+            DockPanel.SetDock(profActions, Dock.Right);
+
+            Button exportJsonBtn = CreateActionButton(L("Profil Dışa Aktar (.json)", "Export Profile (.json)"), false);
+            exportJsonBtn.Margin = new Thickness(0, 0, 8, 0);
+            exportJsonBtn.Click += (s, e) => ExportProfileJsonDialog();
+
+            Button importJsonBtn = CreateActionButton(L("Profil İçe Aktar (.json)", "Import Profile (.json)"), false);
+            importJsonBtn.Click += (s, e) => ImportProfileJsonDialog();
+
+            profActions.Children.Add(exportJsonBtn);
+            profActions.Children.Add(importJsonBtn);
+
             TextBlock profTitle = new TextBlock
             {
                 Text = L("Tek Tık Optimizasyon Profilleri", "One-Click Optimization Profiles"),
                 FontSize = 16,
                 FontWeight = FontWeights.SemiBold,
                 Foreground = InkPrimary,
-                Margin = new Thickness(0, 0, 0, 12)
+                VerticalAlignment = VerticalAlignment.Center
             };
-            _contentHost.Children.Add(profTitle);
+            profHeader.Children.Add(profActions);
+            profHeader.Children.Add(profTitle);
+            _contentHost.Children.Add(profHeader);
 
             Grid profGrid = new Grid();
             profGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
@@ -4380,6 +5407,247 @@ namespace EmrTweak
             );
 
             _contentHost.Children.Add(profGrid);
+        }
+
+        private void RenderMetricsReportCard()
+        {
+            Border card = new Border
+            {
+                Background = BgSurface,
+                BorderBrush = BorderSubtle,
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(8),
+                Padding = new Thickness(18, 16, 18, 16),
+                Margin = new Thickness(0, 0, 0, 22)
+            };
+
+            StackPanel sp = new StackPanel();
+            DockPanel header = new DockPanel { Margin = new Thickness(0, 0, 0, 10) };
+
+            WrapPanel btns = new WrapPanel();
+            DockPanel.SetDock(btns, Dock.Right);
+
+            Button capBeforeBtn = CreateActionButton(L("Önce Yakala", "Capture Before"), false);
+            capBeforeBtn.Margin = new Thickness(0, 0, 6, 4);
+            capBeforeBtn.Click += (s, e) =>
+            {
+                RunBackgroundWork(
+                    L("Önce (Before) sistem metrikleri yakalanıyor...", "Capturing Before system metrics..."),
+                    () => SystemMetricsSnapshot.Capture(_bestDnsMs, _bestDnsName),
+                    snap =>
+                    {
+                        _beforeSnapshot = snap;
+                        Log(L("Önce (Before) performans ölçümü kaydedildi.", "Before performance snapshot captured."));
+                        RenderActiveView();
+                    }
+                );
+            };
+
+            Button capAfterBtn = CreateActionButton(L("Sonra Yakala", "Capture After"), true);
+            capAfterBtn.Margin = new Thickness(0, 0, 6, 4);
+            capAfterBtn.Click += (s, e) =>
+            {
+                RunBackgroundWork(
+                    L("Sonra (After) sistem metrikleri yakalanıyor...", "Capturing After system metrics..."),
+                    () => SystemMetricsSnapshot.Capture(_bestDnsMs, _bestDnsName),
+                    snap =>
+                    {
+                        _afterSnapshot = snap;
+                        Log(L("Sonra (After) performans ölçümü kaydedildi.", "After performance snapshot captured."));
+                        RenderActiveView();
+                    }
+                );
+            };
+
+            Button copyMdBtn = CreateActionButton(L("Markdown Kopyala", "Copy Markdown"), false);
+            copyMdBtn.Margin = new Thickness(0, 0, 6, 4);
+            copyMdBtn.Click += (s, e) =>
+            {
+                SystemMetricsSnapshot b = _beforeSnapshot != null ? _beforeSnapshot : SystemMetricsSnapshot.Capture(_bestDnsMs, _bestDnsName);
+                SystemMetricsSnapshot a = _afterSnapshot != null ? _afterSnapshot : SystemMetricsSnapshot.Capture(_bestDnsMs, _bestDnsName);
+                string md = SystemMetricsSnapshot.BuildMarkdownReport(b, a, _lang == UiLanguage.EN);
+                Clipboard.SetText(md);
+                Log(L("Önce / Sonra Markdown performans raporu panoya kopyalandı.", "Before / After Markdown report copied to clipboard."));
+            };
+
+            Button savePngBtn = CreateActionButton(L("PNG Kart Kaydet", "Save PNG Card"), false);
+            savePngBtn.Margin = new Thickness(0, 0, 0, 4);
+            savePngBtn.Click += (s, e) =>
+            {
+                SaveFileDialog dlg = new SaveFileDialog();
+                dlg.Filter = "PNG Image (*.png)|*.png";
+                dlg.FileName = string.Format("EmrTweak_Report_{0:yyyyMMdd_HHmmss}.png", DateTime.Now);
+                if (dlg.ShowDialog() == true)
+                {
+                    try
+                    {
+                        SystemMetricsSnapshot b = _beforeSnapshot != null ? _beforeSnapshot : SystemMetricsSnapshot.Capture(_bestDnsMs, _bestDnsName);
+                        SystemMetricsSnapshot a = _afterSnapshot != null ? _afterSnapshot : SystemMetricsSnapshot.Capture(_bestDnsMs, _bestDnsName);
+                        string path = SystemMetricsSnapshot.SaveComparisonPng(b, a, _lang == UiLanguage.EN, dlg.FileName);
+                        Log(L("Performans karşılaştırma PNG kartı kaydedildi: ", "Performance comparison PNG card saved: ") + path);
+                    }
+                    catch (Exception ex)
+                    {
+                        Log(L("PNG kaydetme hatası: ", "PNG save error: ") + ex.Message);
+                    }
+                }
+            };
+
+            btns.Children.Add(capBeforeBtn);
+            btns.Children.Add(capAfterBtn);
+            btns.Children.Add(copyMdBtn);
+            btns.Children.Add(savePngBtn);
+
+            StackPanel titleStack = new StackPanel();
+            titleStack.Children.Add(new TextBlock
+            {
+                Text = L("Önce & Sonra Performans Rapor Kartı", "Before vs. After Performance Report Card"),
+                FontSize = 15,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = InkPrimary
+            });
+            titleStack.Children.Add(new TextBlock
+            {
+                Text = L("Optimizasyon öncesi ve sonrası disk, RAM, işlem sayısı, başlangıç uygulamaları ve DNS gecikmesini karşılaştırın.", "Compare disk space, RAM usage, running processes, startup apps, and DNS latency before and after optimization."),
+                FontSize = 12,
+                Foreground = InkSecondary,
+                Margin = new Thickness(0, 2, 0, 0)
+            });
+
+            header.Children.Add(btns);
+            header.Children.Add(titleStack);
+            sp.Children.Add(header);
+
+            Grid tbl = new Grid { Margin = new Thickness(0, 6, 0, 0) };
+            tbl.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(2, GridUnitType.Star) });
+            tbl.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            tbl.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            tbl.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+            AddMetricsRow(tbl, 0, L("METRİK", "METRIC"), L("ÖNCE", "BEFORE"), L("SONRA", "AFTER"), L("FARK", "DELTA"), true, InkSecondary);
+
+            if (_beforeSnapshot == null)
+            {
+                AddMetricsRow(tbl, 1, L("Sistem Ölçümü", "System Snapshot"), L("Hazırlanıyor...", "Capturing..."), "-", "-", false, InkSecondary);
+            }
+            else
+            {
+                SystemMetricsSnapshot b = _beforeSnapshot;
+                SystemMetricsSnapshot a = _afterSnapshot;
+
+                string diskB = string.Format(CultureInfo.InvariantCulture, "{0:0.00} GB", b.FreeDiskGb);
+                string diskA = a != null ? string.Format(CultureInfo.InvariantCulture, "{0:0.00} GB", a.FreeDiskGb) : "-";
+                string diskD = a != null ? string.Format(CultureInfo.InvariantCulture, "{0:+0.00;-0.00;0.00} GB", a.FreeDiskGb - b.FreeDiskGb) : "-";
+                AddMetricsRow(tbl, 1, L("Boş Disk Alanı (C:)", "Free Disk Space (C:)"), diskB, diskA, diskD, false, (a != null && a.FreeDiskGb > b.FreeDiskGb) ? AppliedFg : InkConsole);
+
+                string procB = b.ProcessCount.ToString(CultureInfo.InvariantCulture);
+                string procA = a != null ? a.ProcessCount.ToString(CultureInfo.InvariantCulture) : "-";
+                string procD = a != null ? string.Format(CultureInfo.InvariantCulture, "{0:+0;-0;0}", a.ProcessCount - b.ProcessCount) : "-";
+                AddMetricsRow(tbl, 2, L("Çalışan İşlemler", "Running Processes"), procB, procA, procD, false, (a != null && a.ProcessCount < b.ProcessCount) ? AppliedFg : InkConsole);
+
+                string ramB = string.Format(CultureInfo.InvariantCulture, "{0:0.0} GB ({1:0}%)", b.UsedRamGb, b.RamUsagePercent);
+                string ramA = a != null ? string.Format(CultureInfo.InvariantCulture, "{0:0.0} GB ({1:0}%)", a.UsedRamGb, a.RamUsagePercent) : "-";
+                string ramD = a != null ? string.Format(CultureInfo.InvariantCulture, "{0:+0.0;-0.0;0.0} GB", a.UsedRamGb - b.UsedRamGb) : "-";
+                AddMetricsRow(tbl, 3, L("RAM Kullanımı", "RAM Usage"), ramB, ramA, ramD, false, (a != null && a.UsedRamGb < b.UsedRamGb) ? AppliedFg : InkConsole);
+
+                string stB = b.StartupAppCount.ToString(CultureInfo.InvariantCulture);
+                string stA = a != null ? a.StartupAppCount.ToString(CultureInfo.InvariantCulture) : "-";
+                string stD = a != null ? string.Format(CultureInfo.InvariantCulture, "{0:+0;-0;0}", a.StartupAppCount - b.StartupAppCount) : "-";
+                AddMetricsRow(tbl, 4, L("Başlangıç Uygulamaları", "Startup Apps"), stB, stA, stD, false, (a != null && a.StartupAppCount < b.StartupAppCount) ? AppliedFg : InkConsole);
+
+                string dnsB = b.BestDnsMs > 0 ? string.Format(CultureInfo.InvariantCulture, "{0:0.0} ms ({1})", b.BestDnsMs, b.BestDnsName) : "-";
+                string dnsA = (a != null && a.BestDnsMs > 0) ? string.Format(CultureInfo.InvariantCulture, "{0:0.0} ms ({1})", a.BestDnsMs, a.BestDnsName) : "-";
+                string dnsD = (a != null && a.BestDnsMs > 0 && b.BestDnsMs > 0) ? string.Format(CultureInfo.InvariantCulture, "{0:+0.0;-0.0;0.0} ms", a.BestDnsMs - b.BestDnsMs) : "-";
+                AddMetricsRow(tbl, 5, L("En Hızlı DNS", "Best DNS Latency"), dnsB, dnsA, dnsD, false, (a != null && a.BestDnsMs > 0 && b.BestDnsMs > 0 && a.BestDnsMs < b.BestDnsMs) ? AppliedFg : InkConsole);
+            }
+
+            sp.Children.Add(tbl);
+            card.Child = sp;
+            _contentHost.Children.Add(card);
+        }
+
+        private void AddMetricsRow(Grid grid, int rowIdx, string c0, string c1, string c2, string c3, bool isHeader, Brush deltaBrush)
+        {
+            grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            string[] cols = new string[] { c0, c1, c2, c3 };
+            for (int i = 0; i < 4; i++)
+            {
+                Border cell = new Border
+                {
+                    Background = isHeader ? BgCanvas : Brushes.Transparent,
+                    BorderBrush = BorderSubtle,
+                    BorderThickness = new Thickness(0, 0, 0, 1),
+                    Padding = new Thickness(8, 6, 8, 6)
+                };
+                TextBlock tb = new TextBlock
+                {
+                    Text = cols[i],
+                    FontSize = isHeader ? 11 : 12,
+                    FontWeight = isHeader ? FontWeights.Bold : (i == 3 ? FontWeights.SemiBold : FontWeights.Normal),
+                    FontFamily = (i > 0 && !isHeader) ? new FontFamily("Consolas") : new FontFamily("Segoe UI"),
+                    Foreground = isHeader ? InkSecondary : (i == 3 ? deltaBrush : (i == 0 ? InkPrimary : InkSecondary))
+                };
+                cell.Child = tb;
+                Grid.SetRow(cell, rowIdx);
+                Grid.SetColumn(cell, i);
+                grid.Children.Add(cell);
+            }
+        }
+
+        private void ExportProfileJsonDialog()
+        {
+            List<string> appliedIds = new List<string>();
+            foreach (TweakDefinition t in _allTweaks)
+            {
+                TweakState st;
+                if (_stateCache.TryGetValue(t.Id, out st) && st == TweakState.Applied)
+                {
+                    appliedIds.Add(t.Id);
+                }
+            }
+
+            SaveFileDialog dlg = new SaveFileDialog();
+            dlg.Filter = "EMR Tweak Profile (*.json)|*.json";
+            dlg.FileName = string.Format("EmrTweak_Profile_{0:yyyyMMdd}.json", DateTime.Now);
+            if (dlg.ShowDialog() == true)
+            {
+                try
+                {
+                    string json = ProfileSharing.ExportProfileJson(Path.GetFileNameWithoutExtension(dlg.FileName), appliedIds);
+                    File.WriteAllText(dlg.FileName, json, new UTF8Encoding(false));
+                    Log(string.Format(L("Profil JSON olarak dışa aktarıldı ({0} ayar): {1}", "Profile exported to JSON ({0} tweaks): {1}"), appliedIds.Count, dlg.FileName));
+                }
+                catch (Exception ex)
+                {
+                    Log(L("Profil dışa aktarma hatası: ", "Profile export error: ") + ex.Message);
+                }
+            }
+        }
+
+        private void ImportProfileJsonDialog()
+        {
+            OpenFileDialog dlg = new OpenFileDialog();
+            dlg.Filter = "EMR Tweak Profile (*.json)|*.json";
+            if (dlg.ShowDialog() == true)
+            {
+                try
+                {
+                    string json = File.ReadAllText(dlg.FileName, Encoding.UTF8);
+                    string profileName;
+                    List<string> ids = ProfileSharing.ImportProfileJson(json, out profileName);
+                    if (ids == null || ids.Count == 0)
+                    {
+                        Log(L("İçe aktarılan profil dosyasında uygulanacak ayar bulunamadı.", "No tweaks found in the imported profile JSON."));
+                        return;
+                    }
+                    string label = string.IsNullOrEmpty(profileName) ? Path.GetFileNameWithoutExtension(dlg.FileName) : profileName;
+                    ApplyProfileBatch(label, ids.ToArray(), false);
+                }
+                catch (Exception ex)
+                {
+                    Log(L("Profil içe aktarma hatası: ", "Profile import error: ") + ex.Message);
+                }
+            }
         }
 
         private void AddStatCard(Grid grid, int col, int row, string label, string value, string sub)
@@ -4516,15 +5784,45 @@ namespace EmrTweak
             AddDnsPresetButton(dnsButtons, "Google (8.8.8.8)", "8.8.8.8", "8.8.4.4");
             AddDnsPresetButton(dnsButtons, "Quad9 (9.9.9.9)", "9.9.9.9", "149.112.112.112");
             AddDnsPresetButton(dnsButtons, L("AdGuard Reklam Engelleyici", "AdGuard Ad-Blocking"), "94.140.14.14", "94.140.15.15");
+            AddDnsPresetButton(dnsButtons, "OpenDNS (208.67.222.222)", "208.67.222.222", "208.67.220.220");
             AddDnsPresetButton(dnsButtons, L("Otomatik DNS (DHCP)", "Automatic DNS (DHCP)"), string.Empty, string.Empty);
 
             WrapPanel repairButtons = new WrapPanel();
+            Button benchBtn = CreateActionButton(L("DNS Hız Testi Başlat (Ping Benchmark)", "Run DNS Benchmark"), true);
+            benchBtn.Margin = new Thickness(0, 0, 8, 6);
+            benchBtn.Click += (s, e) =>
+            {
+                RunBackgroundWork(
+                    L("DNS sunucuları paralel olarak test ediliyor...", "Benchmarking DNS servers in parallel..."),
+                    () => DnsBenchmarkEngine.RunBenchmark(),
+                    results =>
+                    {
+                        _dnsBenchResults = results != null ? results : new List<DnsBenchmarkResult>();
+                        DnsBenchmarkResult fastest = _dnsBenchResults.FirstOrDefault(r => r.Reachable);
+                        if (fastest != null)
+                        {
+                            _bestDnsMs = fastest.AvgMs;
+                            _bestDnsName = fastest.Name;
+                            Log(string.Format(L("DNS Benchmark tamamlandı. En hızlı: {0} ({1:0.0} ms)", "DNS Benchmark complete. Fastest: {0} ({1:0.0} ms)"), fastest.Name, fastest.AvgMs));
+                        }
+                        else
+                        {
+                            Log(L("DNS Benchmark tamamlandı, erişilebilir sunucu bulunamadı.", "DNS Benchmark complete; no reachable servers found."));
+                        }
+                        RenderActiveView();
+                    }
+                );
+            };
+
             Button flushBtn = CreateActionButton(L("DNS Önbelleğini Temizle (Flush DNS)", "Flush DNS Cache"), false);
             flushBtn.Margin = new Thickness(0, 0, 8, 6);
             flushBtn.Click += (s, e) =>
             {
-                ActionResult r = SystemEngine.FlushDnsAndResetNetwork(false);
-                Log(r.GetMessage(_lang));
+                RunBackgroundWork(
+                    L("DNS önbelleği temizleniyor...", "Flushing DNS cache..."),
+                    () => SystemEngine.FlushDnsAndResetNetwork(false),
+                    r => Log(r.GetMessage(_lang))
+                );
             };
 
             Button resetNetBtn = CreateActionButton(L("TCP/IP & Winsock Sıfırla", "Reset TCP/IP & Winsock"), false);
@@ -4536,12 +5834,18 @@ namespace EmrTweak
                     Log(L("HATA: TCP/IP ve Winsock sıfırlama için Yönetici yetkisi gerekir.", "ERROR: Administrator rights required to reset TCP/IP and Winsock."));
                     return;
                 }
-                ActionResult r = SystemEngine.FlushDnsAndResetNetwork(true);
-                Log(r.GetMessage(_lang));
-                RefreshSystemState();
+                RunBackgroundWork(
+                    L("TCP/IP ve Winsock sıfırlanıyor...", "Resetting TCP/IP & Winsock..."),
+                    () => SystemEngine.FlushDnsAndResetNetwork(true),
+                    r =>
+                    {
+                        Log(r.GetMessage(_lang));
+                        RefreshSystemStateAsync(false);
+                    }
+                );
             };
 
-            Button nicDefaultsBtn = CreateActionButton(L("EMR Ağ Sürücüsü Düşük Gecikme Varsayılanları", "Apply EMR NIC Low-Latency Defaults"), true);
+            Button nicDefaultsBtn = CreateActionButton(L("EMR Ağ Sürücüsü Düşük Gecikme Varsayılanları", "Apply EMR NIC Low-Latency Defaults"), false);
             nicDefaultsBtn.Margin = new Thickness(0, 0, 8, 6);
             nicDefaultsBtn.Click += (s, e) =>
             {
@@ -4550,17 +5854,134 @@ namespace EmrTweak
                     Log(L("HATA: NIC sürücü kayıt defteri değişikliği için Yönetici yetkisi gerekir.", "ERROR: Administrator rights required to modify NIC driver registry."));
                     return;
                 }
-                ActionResult r = SystemEngine.ApplyNicLowLatencyDriverDefaults();
-                Log(r.GetMessage(_lang));
-                RefreshSystemState();
+                RunBackgroundWork(
+                    L("NIC düşük gecikme sürücü varsayılanları uygulanıyor...", "Applying NIC low-latency driver defaults..."),
+                    () => SystemEngine.ApplyNicLowLatencyDriverDefaults(),
+                    r =>
+                    {
+                        Log(r.GetMessage(_lang));
+                        RefreshSystemStateAsync(false);
+                    }
+                );
             };
 
+            repairButtons.Children.Add(benchBtn);
             repairButtons.Children.Add(flushBtn);
             repairButtons.Children.Add(resetNetBtn);
             repairButtons.Children.Add(nicDefaultsBtn);
 
             dnsPanel.Children.Add(dnsButtons);
             dnsPanel.Children.Add(repairButtons);
+
+            if (_dnsBenchResults != null && _dnsBenchResults.Count > 0)
+            {
+                Border benchBox = new Border
+                {
+                    Background = BgCanvas,
+                    BorderBrush = BorderSubtle,
+                    BorderThickness = new Thickness(1),
+                    CornerRadius = new CornerRadius(6),
+                    Padding = new Thickness(12),
+                    Margin = new Thickness(0, 12, 0, 0)
+                };
+                StackPanel benchList = new StackPanel();
+                double maxMs = 100.0;
+                foreach (DnsBenchmarkResult r in _dnsBenchResults)
+                {
+                    if (r.Reachable && r.AvgMs > maxMs) maxMs = r.AvgMs;
+                }
+
+                bool firstReachableMarked = false;
+                foreach (DnsBenchmarkResult r in _dnsBenchResults)
+                {
+                    DnsBenchmarkResult current = r;
+                    bool isFastest = current.Reachable && !firstReachableMarked;
+                    if (isFastest) firstReachableMarked = true;
+
+                    Grid row = new Grid { Margin = new Thickness(0, 3, 0, 3) };
+                    row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(220) });
+                    row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                    row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(95) });
+                    row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+                    StackPanel nameCol = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+                    nameCol.Children.Add(new TextBlock
+                    {
+                        Text = current.Name + " (" + current.Primary + ")",
+                        FontSize = 12,
+                        FontWeight = isFastest ? FontWeights.Bold : FontWeights.Normal,
+                        Foreground = isFastest ? AppliedFg : InkPrimary,
+                        VerticalAlignment = VerticalAlignment.Center,
+                        Margin = new Thickness(0, 0, 6, 0)
+                    });
+                    if (isFastest)
+                    {
+                        nameCol.Children.Add(CreatePill(L("EN HIZLI", "FASTEST"), AppliedBg, AppliedFg));
+                    }
+                    Grid.SetColumn(nameCol, 0);
+
+                    Border barTrack = new Border
+                    {
+                        Background = BgSurface,
+                        CornerRadius = new CornerRadius(3),
+                        Height = 10,
+                        Margin = new Thickness(8, 0, 12, 0),
+                        VerticalAlignment = VerticalAlignment.Center
+                    };
+                    double ratio = current.Reachable ? Math.Min(1.0, Math.Max(0.08, current.AvgMs / maxMs)) : 0.0;
+                    Border barFill = new Border
+                    {
+                        Background = isFastest ? AccentPrimary : InkConsole,
+                        CornerRadius = new CornerRadius(3),
+                        Height = 10,
+                        HorizontalAlignment = HorizontalAlignment.Left,
+                        Width = Math.Round(ratio * 220.0)
+                    };
+                    barTrack.Child = barFill;
+                    Grid.SetColumn(barTrack, 1);
+
+                    TextBlock msText = new TextBlock
+                    {
+                        Text = current.Reachable ? string.Format(CultureInfo.InvariantCulture, "{0:0.0} ms", current.AvgMs) : L("Erişilemedi", "Timeout"),
+                        FontSize = 12,
+                        FontFamily = new FontFamily("Consolas"),
+                        Foreground = current.Reachable ? (isFastest ? AppliedFg : InkConsole) : RiskAdvFg,
+                        VerticalAlignment = VerticalAlignment.Center
+                    };
+                    Grid.SetColumn(msText, 2);
+
+                    Button applyDnsBtn = CreateActionButton(L("Uygula", "Apply"), isFastest);
+                    applyDnsBtn.Padding = new Thickness(10, 4, 10, 4);
+                    applyDnsBtn.Click += (s2, e2) =>
+                    {
+                        if (!_ctx.IsAdmin)
+                        {
+                            Log(L("HATA: DNS değiştirmek için Yönetici yetkisi gerekir.", "ERROR: Administrator rights required to change DNS servers."));
+                            return;
+                        }
+                        RunBackgroundWork(
+                            string.Format(L("{0} DNS uygulanıyor...", "Applying {0} DNS..."), current.Name),
+                            () => SystemEngine.SetDnsServers(_ctx.ActiveAdapterName, current.Primary, current.Secondary),
+                            res =>
+                            {
+                                Log(res.GetMessage(_lang));
+                                RefreshSystemStateAsync(false);
+                            }
+                        );
+                    };
+                    Grid.SetColumn(applyDnsBtn, 3);
+
+                    row.Children.Add(nameCol);
+                    row.Children.Add(barTrack);
+                    row.Children.Add(msText);
+                    row.Children.Add(applyDnsBtn);
+                    benchList.Children.Add(row);
+                }
+
+                benchBox.Child = benchList;
+                dnsPanel.Children.Add(benchBox);
+            }
+
             dnsCard.Child = dnsPanel;
             _contentHost.Children.Add(dnsCard);
 
@@ -4578,9 +5999,15 @@ namespace EmrTweak
                     Log(L("HATA: DNS değiştirmek için Yönetici yetkisi gerekir.", "ERROR: Administrator rights required to change DNS servers."));
                     return;
                 }
-                ActionResult r = SystemEngine.SetDnsServers(_ctx.ActiveAdapterName, p1, p2);
-                Log(r.GetMessage(_lang));
-                RefreshSystemState();
+                RunBackgroundWork(
+                    string.Format(L("DNS uygulanıyor: {0}...", "Applying DNS: {0}..."), label),
+                    () => SystemEngine.SetDnsServers(_ctx.ActiveAdapterName, p1, p2),
+                    r =>
+                    {
+                        Log(r.GetMessage(_lang));
+                        RefreshSystemStateAsync(false);
+                    }
+                );
             };
             panel.Children.Add(btn);
         }
@@ -4658,7 +6085,27 @@ namespace EmrTweak
                 LineHeight = 19,
                 Margin = new Thickness(0, 0, 0, 6)
             });
-            left.Children.Add(new TextBlock
+
+            Border previewBox = new Border
+            {
+                Background = BgCanvas,
+                BorderBrush = BorderSubtle,
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(5),
+                Padding = new Thickness(10, 7, 10, 7),
+                Margin = new Thickness(0, 6, 0, 0),
+                Visibility = Visibility.Collapsed
+            };
+            StackPanel previewSp = new StackPanel();
+            previewSp.Children.Add(new TextBlock
+            {
+                Text = L("Hedef Kayıt Defteri / Komut / Servis:", "Target Registry / Command / Service:"),
+                FontSize = 10,
+                FontWeight = FontWeights.Bold,
+                Foreground = InkSecondary,
+                Margin = new Thickness(0, 0, 0, 2)
+            });
+            previewSp.Children.Add(new TextBlock
             {
                 Text = tweak.TechnicalDetails,
                 FontSize = 11,
@@ -4666,6 +6113,34 @@ namespace EmrTweak
                 Foreground = InkConsole,
                 TextWrapping = TextWrapping.Wrap
             });
+            previewSp.Children.Add(new TextBlock
+            {
+                Text = string.Format(
+                    L("Otomatik Yedek: %LocalAppData%\\EmrTweak\\Snapshots\\baseline.json  |  Yönetici: {0}",
+                      "Auto Snapshot: %LocalAppData%\\EmrTweak\\Snapshots\\baseline.json  |  Admin: {0}"),
+                    tweak.RequiresAdmin ? L("Gerekli", "Required") : L("İsteğe Bağlı", "Optional")
+                ),
+                FontSize = 10,
+                Foreground = InkSecondary,
+                Margin = new Thickness(0, 4, 0, 0)
+            });
+            previewBox.Child = previewSp;
+
+            Button togglePreviewBtn = CreateActionButton(L("Ne Değiştiriyor? ▾", "What Changes? ▾"), false);
+            togglePreviewBtn.Padding = new Thickness(8, 3, 8, 3);
+            togglePreviewBtn.FontSize = 11;
+            togglePreviewBtn.HorizontalAlignment = HorizontalAlignment.Left;
+            togglePreviewBtn.Click += (s, e) =>
+            {
+                bool show = previewBox.Visibility != Visibility.Visible;
+                previewBox.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
+                togglePreviewBtn.Content = show
+                    ? L("Detayı Gizle ▴", "Hide Details ▴")
+                    : L("Ne Değiştiriyor? ▾", "What Changes? ▾");
+            };
+
+            left.Children.Add(togglePreviewBtn);
+            left.Children.Add(previewBox);
             Grid.SetColumn(left, 0);
 
             StackPanel right = new StackPanel
@@ -4690,6 +6165,508 @@ namespace EmrTweak
             grid.Children.Add(right);
             card.Child = grid;
             return card;
+        }
+
+        private static string FormatBytes(long bytes)
+        {
+            if (bytes >= 1024L * 1024L * 1024L)
+            {
+                return string.Format(CultureInfo.InvariantCulture, "{0:0.00} GB", bytes / (1024.0 * 1024.0 * 1024.0));
+            }
+            if (bytes >= 1024L * 1024L)
+            {
+                return string.Format(CultureInfo.InvariantCulture, "{0:0.0} MB", bytes / (1024.0 * 1024.0));
+            }
+            if (bytes >= 1024L)
+            {
+                return string.Format(CultureInfo.InvariantCulture, "{0:0.0} KB", bytes / 1024.0);
+            }
+            return bytes + " B";
+        }
+
+        private void RenderCleanupTab()
+        {
+            AddSectionHeader(
+                L("Derin Disk Temizleyici, Başlangıç & Bloatware Yönetimi", "Deep Disk Cleaner, Startup & Bloatware Manager"),
+                L("Temizlik öncesi kazanılacak alanı önizleyin, başlangıç uygulamalarını yönetin ve gereksiz UWP uygulamalarını güvenle kaldırın.", "Preview reclaimable disk space before cleaning, toggle startup programs, and safely remove curated UWP bloatware.")
+            );
+
+            // 1. Deep Disk Cleaner Card
+            Border cleanerCard = new Border
+            {
+                Background = BgSurface,
+                BorderBrush = BorderSubtle,
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(8),
+                Padding = new Thickness(18, 16, 18, 16),
+                Margin = new Thickness(0, 0, 0, 18)
+            };
+            StackPanel cleanerSp = new StackPanel();
+            DockPanel cleanerHeader = new DockPanel { Margin = new Thickness(0, 0, 0, 10) };
+
+            WrapPanel cleanerBtns = new WrapPanel();
+            DockPanel.SetDock(cleanerBtns, Dock.Right);
+
+            Button scanDiskBtn = CreateActionButton(L("Alanı Tara", "Scan Space"), false);
+            scanDiskBtn.Margin = new Thickness(0, 0, 8, 4);
+            scanDiskBtn.Click += (s, e) =>
+            {
+                RunBackgroundWork(
+                    L("Önbellek ve geçici klasörler taranıyor...", "Scanning cache and temporary folders..."),
+                    () => DeepDiskCleaner.ScanReclaimableSpace(),
+                    cats =>
+                    {
+                        _cleanupCategories = cats != null ? cats : new List<CleanupCategory>();
+                        _selectedCleanupIds.Clear();
+                        long total = 0;
+                        foreach (CleanupCategory c in _cleanupCategories)
+                        {
+                            _selectedCleanupIds.Add(c.Id);
+                            total += c.BytesFound;
+                        }
+                        Log(string.Format(L("Disk taraması tamamlandı: {0} geri kazanılabilir alan bulundu.", "Disk scan complete: {0} reclaimable space found."), FormatBytes(total)));
+                        RenderActiveView();
+                    }
+                );
+            };
+
+            Button cleanDiskBtn = CreateActionButton(L("Seçilenleri Temizle", "Clean Selected"), true);
+            cleanDiskBtn.Margin = new Thickness(0, 0, 0, 4);
+            cleanDiskBtn.Click += (s, e) =>
+            {
+                List<string> ids = new List<string>(_selectedCleanupIds);
+                if (ids.Count == 0)
+                {
+                    Log(L("Lütfen önce 'Alanı Tara' butonuna basın ve en az bir kategori seçin.", "Please click 'Scan Space' first and select at least one category."));
+                    return;
+                }
+                RunBackgroundWork(
+                    L("Seçilen geçici ve önbellek dosyaları temizleniyor...", "Cleaning selected cache and temporary files..."),
+                    () =>
+                    {
+                        int deleted;
+                        string sumTr;
+                        string sumEn;
+                        DeepDiskCleaner.CleanCategories(ids, out deleted, out sumTr, out sumEn);
+                        return new ActionResult(true, sumTr, sumEn);
+                    },
+                    res =>
+                    {
+                        Log(res.GetMessage(_lang));
+                        RunBackgroundWork(
+                            L("Kalan alan yeniden taranıyor...", "Re-scanning remaining space..."),
+                            () => DeepDiskCleaner.ScanReclaimableSpace(),
+                            cats =>
+                            {
+                                _cleanupCategories = cats != null ? cats : new List<CleanupCategory>();
+                                RenderActiveView();
+                            }
+                        );
+                    }
+                );
+            };
+
+            cleanerBtns.Children.Add(scanDiskBtn);
+            cleanerBtns.Children.Add(cleanDiskBtn);
+
+            StackPanel cleanerTitleSp = new StackPanel();
+            cleanerTitleSp.Children.Add(new TextBlock
+            {
+                Text = L("Derin Disk Temizleyici (Önizlemeli)", "Deep Disk Cleaner (With Preview)"),
+                FontSize = 15,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = InkPrimary
+            });
+            cleanerTitleSp.Children.Add(new TextBlock
+            {
+                Text = L("Temp, Prefetch, Windows Update İndirmeleri, Shader Cache, Crash Dumps ve Teslim İyileştirme önbellekleri.", "Temp, Prefetch, Windows Update Downloads, Shader Cache, Crash Dumps, and Delivery Optimization caches."),
+                FontSize = 12,
+                Foreground = InkSecondary
+            });
+            cleanerHeader.Children.Add(cleanerBtns);
+            cleanerHeader.Children.Add(cleanerTitleSp);
+            cleanerSp.Children.Add(cleanerHeader);
+
+            if (_cleanupCategories.Count == 0)
+            {
+                cleanerSp.Children.Add(new TextBlock
+                {
+                    Text = L("Önizleme görmek için 'Alanı Tara' butonuna tıklayın.", "Click 'Scan Space' to preview reclaimable space per category."),
+                    FontSize = 12,
+                    Foreground = InkSecondary,
+                    Margin = new Thickness(0, 4, 0, 0)
+                });
+            }
+            else
+            {
+                long totalBytes = 0;
+                int totalFiles = 0;
+                foreach (CleanupCategory cat in _cleanupCategories)
+                {
+                    CleanupCategory current = cat;
+                    if (_selectedCleanupIds.Contains(current.Id))
+                    {
+                        totalBytes += current.BytesFound;
+                        totalFiles += current.FileCount;
+                    }
+
+                    Grid row = new Grid { Margin = new Thickness(0, 3, 0, 3) };
+                    row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                    row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(110) });
+                    row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(95) });
+
+                    CheckBox cb = new CheckBox
+                    {
+                        Content = _lang == UiLanguage.EN ? current.NameEn : current.NameTr,
+                        IsChecked = _selectedCleanupIds.Contains(current.Id),
+                        Foreground = InkPrimary,
+                        FontSize = 12,
+                        VerticalAlignment = VerticalAlignment.Center
+                    };
+                    cb.Checked += (s2, e2) => { _selectedCleanupIds.Add(current.Id); };
+                    cb.Unchecked += (s2, e2) => { _selectedCleanupIds.Remove(current.Id); };
+                    Grid.SetColumn(cb, 0);
+
+                    TextBlock fc = new TextBlock
+                    {
+                        Text = string.Format(L("{0} dosya", "{0} files"), current.FileCount),
+                        FontSize = 12,
+                        Foreground = InkSecondary,
+                        VerticalAlignment = VerticalAlignment.Center
+                    };
+                    Grid.SetColumn(fc, 1);
+
+                    TextBlock sz = new TextBlock
+                    {
+                        Text = FormatBytes(current.BytesFound),
+                        FontSize = 12,
+                        FontFamily = new FontFamily("Consolas"),
+                        FontWeight = FontWeights.SemiBold,
+                        Foreground = current.BytesFound > 0 ? AppliedFg : InkSecondary,
+                        HorizontalAlignment = HorizontalAlignment.Right,
+                        VerticalAlignment = VerticalAlignment.Center
+                    };
+                    Grid.SetColumn(sz, 2);
+
+                    row.Children.Add(cb);
+                    row.Children.Add(fc);
+                    row.Children.Add(sz);
+                    cleanerSp.Children.Add(row);
+                }
+
+                Border totalBanner = new Border
+                {
+                    Background = BgCanvas,
+                    BorderBrush = AccentPrimary,
+                    BorderThickness = new Thickness(1),
+                    CornerRadius = new CornerRadius(6),
+                    Padding = new Thickness(12, 8, 12, 8),
+                    Margin = new Thickness(0, 10, 0, 0)
+                };
+                totalBanner.Child = new TextBlock
+                {
+                    Text = string.Format(
+                        L("Toplam Geri Kazanılabilir Alan: {0} ({1} dosya)", "Total Reclaimable Space: {0} ({1} files)"),
+                        FormatBytes(totalBytes), totalFiles
+                    ),
+                    FontSize = 13,
+                    FontWeight = FontWeights.Bold,
+                    Foreground = AppliedFg
+                };
+                cleanerSp.Children.Add(totalBanner);
+            }
+
+            cleanerCard.Child = cleanerSp;
+            _contentHost.Children.Add(cleanerCard);
+
+            // 2. Startup Manager Card
+            Border startupCard = new Border
+            {
+                Background = BgSurface,
+                BorderBrush = BorderSubtle,
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(8),
+                Padding = new Thickness(18, 16, 18, 16),
+                Margin = new Thickness(0, 0, 0, 18)
+            };
+            StackPanel startupSp = new StackPanel();
+            DockPanel startupHeader = new DockPanel { Margin = new Thickness(0, 0, 0, 10) };
+
+            Button scanStartupBtn = CreateActionButton(L("Başlangıcı Tara", "Scan Startup"), false);
+            DockPanel.SetDock(scanStartupBtn, Dock.Right);
+            scanStartupBtn.Click += (s, e) =>
+            {
+                RunBackgroundWork(
+                    L("Başlangıç uygulamaları taranıyor...", "Scanning startup items..."),
+                    () => StartupBloatManager.ScanStartupItems(),
+                    items =>
+                    {
+                        _startupItems = items != null ? items : new List<StartupItem>();
+                        Log(string.Format(L("{0} başlangıç öğesi listelendi.", "{0} startup item(s) listed."), _startupItems.Count));
+                        RenderActiveView();
+                    }
+                );
+            };
+
+            StackPanel startupTitleSp = new StackPanel();
+            startupTitleSp.Children.Add(new TextBlock
+            {
+                Text = L("Başlangıç Uygulamaları Yöneticisi (Startup Manager)", "Startup Applications Manager"),
+                FontSize = 15,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = InkPrimary
+            });
+            startupTitleSp.Children.Add(new TextBlock
+            {
+                Text = L("HKCU / HKLM başlangıç girdilerini komutunu kaybetmeden güvenli biçimde açıp kapatın.", "Safely enable or disable HKCU / HKLM startup entries without losing their command path."),
+                FontSize = 12,
+                Foreground = InkSecondary
+            });
+            startupHeader.Children.Add(scanStartupBtn);
+            startupHeader.Children.Add(startupTitleSp);
+            startupSp.Children.Add(startupHeader);
+
+            if (_startupItems.Count == 0)
+            {
+                startupSp.Children.Add(new TextBlock
+                {
+                    Text = L("Başlangıç öğelerini görmek için 'Başlangıcı Tara' butonuna tıklayın.", "Click 'Scan Startup' to inspect startup applications."),
+                    FontSize = 12,
+                    Foreground = InkSecondary
+                });
+            }
+            else
+            {
+                foreach (StartupItem item in _startupItems)
+                {
+                    StartupItem current = item;
+                    Border rowBox = new Border
+                    {
+                        Background = BgCanvas,
+                        BorderBrush = BorderSubtle,
+                        BorderThickness = new Thickness(1),
+                        CornerRadius = new CornerRadius(5),
+                        Padding = new Thickness(10, 8, 10, 8),
+                        Margin = new Thickness(0, 4, 0, 0)
+                    };
+                    Grid row = new Grid();
+                    row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                    row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+                    StackPanel info = new StackPanel { Margin = new Thickness(0, 0, 12, 0) };
+                    WrapPanel topLine = new WrapPanel();
+                    topLine.Children.Add(new TextBlock
+                    {
+                        Text = current.Name,
+                        FontSize = 13,
+                        FontWeight = FontWeights.SemiBold,
+                        Foreground = InkPrimary,
+                        Margin = new Thickness(0, 0, 8, 2)
+                    });
+                    topLine.Children.Add(CreatePill(
+                        current.IsEnabled ? L("AKTİF", "ENABLED") : L("DEVRE DIŞI", "DISABLED"),
+                        current.IsEnabled ? AppliedBg : DefaultBadgeBg,
+                        current.IsEnabled ? AppliedFg : InkSecondary
+                    ));
+                    topLine.Children.Add(CreatePill(current.Location, DefaultBadgeBg, InkSecondary));
+                    info.Children.Add(topLine);
+                    info.Children.Add(new TextBlock
+                    {
+                        Text = current.Command,
+                        FontSize = 11,
+                        FontFamily = new FontFamily("Consolas"),
+                        Foreground = InkConsole,
+                        TextTrimming = TextTrimming.CharacterEllipsis
+                    });
+                    Grid.SetColumn(info, 0);
+
+                    Button toggleBtn = CreateActionButton(current.IsEnabled ? L("Devre Dışı Bırak", "Disable") : L("Etkinleştir", "Enable"), !current.IsEnabled);
+                    toggleBtn.VerticalAlignment = VerticalAlignment.Center;
+                    toggleBtn.Click += (s2, e2) =>
+                    {
+                        if (current.IsMachineScope && !_ctx.IsAdmin)
+                        {
+                            Log(L("HATA: HKLM başlangıç öğesini değiştirmek için Yönetici yetkisi gerekir.", "ERROR: Administrator rights required to modify HKLM startup items."));
+                            return;
+                        }
+                        bool targetEnable = !current.IsEnabled;
+                        RunBackgroundWork(
+                            string.Format(L("{0} başlangıç durumu güncelleniyor...", "Updating startup state for {0}..."), current.Name),
+                            () =>
+                            {
+                                string err;
+                                bool ok = StartupBloatManager.SetStartupItemEnabled(current, targetEnable, out err);
+                                return new ActionResult(
+                                    ok,
+                                    ok ? string.Format("{0} -> {1}", current.Name, targetEnable ? "Etkinleştirildi" : "Devre dışı bırakıldı") : "Hata: " + err,
+                                    ok ? string.Format("{0} -> {1}", current.Name, targetEnable ? "Enabled" : "Disabled") : "Error: " + err
+                                );
+                            },
+                            res =>
+                            {
+                                Log(res.GetMessage(_lang));
+                                _startupItems = StartupBloatManager.ScanStartupItems();
+                                RenderActiveView();
+                            }
+                        );
+                    };
+                    Grid.SetColumn(toggleBtn, 1);
+
+                    row.Children.Add(info);
+                    row.Children.Add(toggleBtn);
+                    rowBox.Child = row;
+                    startupSp.Children.Add(rowBox);
+                }
+            }
+
+            startupCard.Child = startupSp;
+            _contentHost.Children.Add(startupCard);
+
+            // 3. Safe UWP Bloatware Remover Card
+            Border bloatCard = new Border
+            {
+                Background = BgSurface,
+                BorderBrush = BorderSubtle,
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(8),
+                Padding = new Thickness(18, 16, 18, 16),
+                Margin = new Thickness(0, 0, 0, 12)
+            };
+            StackPanel bloatSp = new StackPanel();
+            DockPanel bloatHeader = new DockPanel { Margin = new Thickness(0, 0, 0, 10) };
+
+            Button scanBloatBtn = CreateActionButton(L("Bloatware Tara", "Scan Bloatware"), false);
+            DockPanel.SetDock(scanBloatBtn, Dock.Right);
+            scanBloatBtn.Click += (s, e) =>
+            {
+                RunBackgroundWork(
+                    L("Kurulu UWP bloatware uygulamaları taranıyor...", "Scanning installed UWP bloatware apps..."),
+                    () => StartupBloatManager.ScanBloatApps(),
+                    items =>
+                    {
+                        _bloatItems = items != null ? items : new List<BloatAppItem>();
+                        int installed = _bloatItems.Count(b => b.IsInstalled);
+                        Log(string.Format(L("Bloatware taraması tamamlandı: {0} kurulu uygulama bulundu.", "Bloatware scan complete: {0} installed app(s) found."), installed));
+                        RenderActiveView();
+                    }
+                );
+            };
+
+            StackPanel bloatTitleSp = new StackPanel();
+            bloatTitleSp.Children.Add(new TextBlock
+            {
+                Text = L("Güvenli UWP Bloatware Kaldırıcı", "Safe Curated UWP Bloatware Remover"),
+                FontSize = 15,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = InkPrimary
+            });
+            bloatTitleSp.Children.Add(new TextBlock
+            {
+                Text = L("Microsoft Store, Ayarlar, Hesap Makinesi ve Windows Defender'a asla dokunmaz.", "Never touches Microsoft Store, Settings, Calculator, or Windows Defender."),
+                FontSize = 12,
+                Foreground = InkSecondary
+            });
+            bloatHeader.Children.Add(scanBloatBtn);
+            bloatHeader.Children.Add(bloatTitleSp);
+            bloatSp.Children.Add(bloatHeader);
+
+            if (_bloatItems.Count == 0)
+            {
+                bloatSp.Children.Add(new TextBlock
+                {
+                    Text = L("Kurulu gereksiz Windows uygulamalarını taramak için 'Bloatware Tara' butonuna tıklayın.", "Click 'Scan Bloatware' to check for removable preinstalled UWP apps."),
+                    FontSize = 12,
+                    Foreground = InkSecondary
+                });
+            }
+            else
+            {
+                foreach (BloatAppItem app in _bloatItems)
+                {
+                    BloatAppItem current = app;
+                    Border rowBox = new Border
+                    {
+                        Background = BgCanvas,
+                        BorderBrush = BorderSubtle,
+                        BorderThickness = new Thickness(1),
+                        CornerRadius = new CornerRadius(5),
+                        Padding = new Thickness(10, 8, 10, 8),
+                        Margin = new Thickness(0, 4, 0, 0)
+                    };
+                    Grid row = new Grid();
+                    row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                    row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+                    StackPanel info = new StackPanel();
+                    WrapPanel topLine = new WrapPanel();
+                    topLine.Children.Add(new TextBlock
+                    {
+                        Text = _lang == UiLanguage.EN ? current.DisplayNameEn : current.DisplayNameTr,
+                        FontSize = 13,
+                        FontWeight = FontWeights.SemiBold,
+                        Foreground = InkPrimary,
+                        Margin = new Thickness(0, 0, 8, 2)
+                    });
+                    topLine.Children.Add(CreatePill(
+                        current.IsInstalled ? L("KURULU", "INSTALLED") : L("KALDIRILDI / YOK", "NOT INSTALLED"),
+                        current.IsInstalled ? RiskModBg : AppliedBg,
+                        current.IsInstalled ? RiskModFg : AppliedFg
+                    ));
+                    info.Children.Add(topLine);
+                    info.Children.Add(new TextBlock
+                    {
+                        Text = current.PackagePattern,
+                        FontSize = 11,
+                        FontFamily = new FontFamily("Consolas"),
+                        Foreground = InkSecondary
+                    });
+                    Grid.SetColumn(info, 0);
+
+                    if (current.IsInstalled)
+                    {
+                        Button rmBtn = CreateActionButton(L("Kaldır", "Remove"), false);
+                        rmBtn.VerticalAlignment = VerticalAlignment.Center;
+                        rmBtn.Click += (s2, e2) =>
+                        {
+                            RunBackgroundWork(
+                                string.Format(L("{0} kaldırılıyor...", "Removing {0}..."), current.Name),
+                                () =>
+                                {
+                                    string err;
+                                    bool ok = StartupBloatManager.RemoveBloatApp(current.PackagePattern, out err);
+                                    return new ActionResult(
+                                        ok,
+                                        ok ? current.DisplayNameTr + " kaldırıldı." : "Kaldırılamadı: " + err,
+                                        ok ? current.DisplayNameEn + " removed." : "Removal failed: " + err
+                                    );
+                                },
+                                res =>
+                                {
+                                    Log(res.GetMessage(_lang));
+                                    RunBackgroundWork(
+                                        L("UWP listesi yenileniyor...", "Refreshing UWP list..."),
+                                        () => StartupBloatManager.ScanBloatApps(),
+                                        items =>
+                                        {
+                                            _bloatItems = items != null ? items : new List<BloatAppItem>();
+                                            RenderActiveView();
+                                        }
+                                    );
+                                }
+                            );
+                        };
+                        Grid.SetColumn(rmBtn, 1);
+                        row.Children.Add(rmBtn);
+                    }
+
+                    row.Children.Add(info);
+                    rowBox.Child = row;
+                    bloatSp.Children.Add(rowBox);
+                }
+            }
+
+            bloatCard.Child = bloatSp;
+            _contentHost.Children.Add(bloatCard);
         }
 
         private void RenderToolsTab()
@@ -4896,16 +6873,15 @@ namespace EmrTweak
                 ));
                 return;
             }
-            try
-            {
-                ActionResult r = action();
-                Log(r.GetMessage(_lang));
-            }
-            catch (Exception ex)
-            {
-                Log(L("HATA: ", "ERROR: ") + ex.Message);
-            }
-            RefreshSystemState();
+            RunBackgroundWork(
+                L("Sistem aracı çalıştırılıyor...", "Running system tool..."),
+                () => action(),
+                r =>
+                {
+                    if (r != null) Log(r.GetMessage(_lang));
+                    RefreshSystemStateAsync(false);
+                }
+            );
         }
 
         private Border CreateStateBadge(TweakState state)
@@ -5007,54 +6983,98 @@ namespace EmrTweak
                 return;
             }
 
-            try
-            {
-                ActionResult res = revert ? tweak.Revert(_ctx) : tweak.Apply(_ctx);
-                string verb = revert ? L("GERİ AL", "REVERT") : L("UYGULA", "APPLY");
-                Log(string.Format("[{0}] {1}: {2}", verb, tweak.GetName(_lang), res.GetMessage(_lang)));
-            }
-            catch (Exception ex)
-            {
-                Log(string.Format(L("HATA [{0}]: {1}", "ERROR [{0}]: {1}"), tweak.GetName(_lang), ex.Message));
-            }
-
-            RefreshSystemState();
+            string verb = revert ? L("GERİ AL", "REVERT") : L("UYGULA", "APPLY");
+            SystemContext ctxCopy = _ctx;
+            RunBackgroundWork(
+                string.Format("[{0}] {1}...", verb, tweak.GetName(_lang)),
+                () =>
+                {
+                    if (revert)
+                    {
+                        return tweak.Revert(ctxCopy);
+                    }
+                    using (SnapshotManager.BeginTweakScope(tweak.Id))
+                    {
+                        return tweak.Apply(ctxCopy);
+                    }
+                },
+                res =>
+                {
+                    if (res != null)
+                    {
+                        Log(string.Format("[{0}] {1}: {2}", verb, tweak.GetName(_lang), res.GetMessage(_lang)));
+                    }
+                    RefreshSystemStateAsync(false);
+                }
+            );
         }
 
         private void ApplyProfileBatch(string profileName, string[] tweakIds, bool revert)
         {
-            int ok = 0;
-            int fail = 0;
+            SystemContext ctxCopy = _ctx;
+            UiLanguage langCopy = _lang;
             Log(string.Format(L("Profil başlatılıyor: {0} ({1} ayar)...", "Starting profile: {0} ({1} tweaks)..."), profileName, tweakIds.Length));
 
-            foreach (string id in tweakIds)
-            {
-                TweakDefinition tweak = _allTweaks.FirstOrDefault(t => t.Id == id);
-                if (tweak == null) continue;
-                if (tweak.RequiresAdmin && !_ctx.IsAdmin)
+            RunBackgroundWork(
+                string.Format(L("Profil uygulanıyor: {0}...", "Applying profile: {0}..."), profileName),
+                () =>
                 {
-                    fail++;
-                    Log(L("ATLANDI (Yönetici Gerekli): ", "SKIPPED (Admin Required): ") + tweak.GetName(_lang));
-                    continue;
-                }
-                try
+                    int ok = 0;
+                    int fail = 0;
+                    List<string> lines = new List<string>();
+                    foreach (string id in tweakIds)
+                    {
+                        TweakDefinition tweak = _allTweaks.FirstOrDefault(t => t.Id == id);
+                        if (tweak == null) continue;
+                        if (tweak.RequiresAdmin && !ctxCopy.IsAdmin)
+                        {
+                            fail++;
+                            lines.Add((langCopy == UiLanguage.EN ? "SKIPPED (Admin Required): " : "ATLANDI (Yönetici Gerekli): ") + tweak.GetName(langCopy));
+                            continue;
+                        }
+                        try
+                        {
+                            ActionResult res;
+                            if (revert)
+                            {
+                                res = tweak.Revert(ctxCopy);
+                            }
+                            else
+                            {
+                                using (SnapshotManager.BeginTweakScope(tweak.Id))
+                                {
+                                    res = tweak.Apply(ctxCopy);
+                                }
+                            }
+                            if (res.Success) ok++; else fail++;
+                            lines.Add("  -> " + tweak.GetName(langCopy) + ": " + res.GetMessage(langCopy));
+                        }
+                        catch (Exception ex)
+                        {
+                            fail++;
+                            lines.Add((langCopy == UiLanguage.EN ? "  -> ERROR (" : "  -> HATA (") + tweak.GetName(langCopy) + "): " + ex.Message);
+                        }
+                    }
+                    lines.Add(string.Format(
+                        langCopy == UiLanguage.EN
+                            ? "Profile completed ({0}): {1} succeeded, {2} failed/skipped."
+                            : "Profil tamamlandı ({0}): {1} başarılı, {2} başarısız/atlandı.",
+                        profileName, ok, fail
+                    ));
+                    return lines;
+                },
+                lines =>
                 {
-                    ActionResult res = revert ? tweak.Revert(_ctx) : tweak.Apply(_ctx);
-                    if (res.Success) ok++; else fail++;
-                    Log("  -> " + tweak.GetName(_lang) + ": " + res.GetMessage(_lang));
+                    if (lines != null)
+                    {
+                        foreach (string line in lines)
+                        {
+                            Log(line);
+                        }
+                    }
+                    RefreshSystemStateAsync(false);
                 }
-                catch (Exception ex)
-                {
-                    fail++;
-                    Log(L("  -> HATA (", "  -> ERROR (") + tweak.GetName(_lang) + "): " + ex.Message);
-                }
-            }
-
-            Log(string.Format(
-                L("Profil tamamlandı ({0}): {1} başarılı, {2} başarısız/atlandı.", "Profile completed ({0}): {1} succeeded, {2} failed/skipped."),
-                profileName, ok, fail
-            ));
-            RefreshSystemState();
+            );
         }
 
         private void ExportReport()
@@ -5216,6 +7236,100 @@ namespace EmrTweak
                     return 1;
                 }
                 Console.WriteLine("REVERSIBLE_REGISTRY_TEST_OK");
+
+                // Universal JSON Snapshot backup & restore test
+                string snapTestKey = @"Software\EmrTweak\SelfTestSnapshot";
+                string snapTweakId = "selftest_snap";
+                SystemEngine.WriteRegString(RegistryHive.CurrentUser, snapTestKey, "Flags", "510");
+                string savedSnapPath = string.Empty;
+                using (SnapshotManager.SnapshotScope scope = SnapshotManager.BeginTweakScope(snapTweakId))
+                {
+                    SystemEngine.WriteRegString(RegistryHive.CurrentUser, snapTestKey, "Flags", "0");
+                    scope.Dispose();
+                    savedSnapPath = scope.LastSavedSnapshotPath;
+                }
+                if (string.IsNullOrEmpty(savedSnapPath) || !File.Exists(savedSnapPath))
+                {
+                    Console.WriteLine("FAIL: SNAPSHOT_BACKUP_OK snapshot file not created");
+                    return 1;
+                }
+                int restoredCount = SnapshotManager.RestoreTweakFromBaseline(snapTweakId);
+                string restoredVal = SystemEngine.ReadRegString(RegistryHive.CurrentUser, snapTestKey, "Flags");
+                SnapshotManager.RemoveTweakFromBaseline(snapTweakId);
+                SystemEngine.DeleteRegTree(RegistryHive.CurrentUser, snapTestKey);
+                try { File.Delete(savedSnapPath); } catch { }
+                if (restoredCount < 1 || restoredVal != "510")
+                {
+                    Console.WriteLine("FAIL: SNAPSHOT_BACKUP_OK restore mismatch: " + restoredVal);
+                    return 1;
+                }
+                Console.WriteLine("SNAPSHOT_BACKUP_OK");
+
+                // Async RunProcess normal + timeout kill test (no deadlock, no InvalidOperationException)
+                int procOkCode;
+                string procOkOut = SystemEngine.RunProcess("cmd.exe", "/c echo ASYNC_OK", out procOkCode, 5000);
+                if (procOkCode != 0 || procOkOut.IndexOf("ASYNC_OK", StringComparison.OrdinalIgnoreCase) < 0)
+                {
+                    Console.WriteLine("FAIL: RUNPROCESS_ASYNC_OK normal run failed");
+                    return 1;
+                }
+                int timeoutCode;
+                SystemEngine.RunProcess("cmd.exe", "/c ping -n 6 127.0.0.1 >nul", out timeoutCode, 350);
+                if (timeoutCode != -1)
+                {
+                    Console.WriteLine("FAIL: RUNPROCESS_ASYNC_OK timeout did not return -1");
+                    return 1;
+                }
+                Console.WriteLine("RUNPROCESS_ASYNC_OK");
+
+                // Metrics Snapshot + Markdown + PNG card test
+                SystemMetricsSnapshot snapBefore = SystemMetricsSnapshot.Capture(18.4, "Cloudflare");
+                SystemMetricsSnapshot snapAfter = SystemMetricsSnapshot.Capture(12.1, "Cloudflare");
+                string mdReport = SystemMetricsSnapshot.BuildMarkdownReport(snapBefore, snapAfter, true);
+                if (string.IsNullOrWhiteSpace(mdReport) || mdReport.IndexOf("|", StringComparison.Ordinal) < 0)
+                {
+                    Console.WriteLine("FAIL: METRICS_REPORT_OK markdown report empty");
+                    return 1;
+                }
+                string tmpPng = Path.Combine(Path.GetTempPath(), "emrtweak_selftest_card.png");
+                try
+                {
+                    SystemMetricsSnapshot.SaveComparisonPng(snapBefore, snapAfter, true, tmpPng);
+                    FileInfo pngFi = new FileInfo(tmpPng);
+                    if (!pngFi.Exists || pngFi.Length < 1000)
+                    {
+                        Console.WriteLine("FAIL: METRICS_REPORT_OK PNG card invalid");
+                        return 1;
+                    }
+                }
+                finally
+                {
+                    try { if (File.Exists(tmpPng)) File.Delete(tmpPng); } catch { }
+                }
+                Console.WriteLine("METRICS_REPORT_OK");
+
+                // Deep Disk Cleaner scan test
+                List<CleanupCategory> scanCats = DeepDiskCleaner.ScanReclaimableSpace();
+                if (scanCats == null || scanCats.Count == 0)
+                {
+                    Console.WriteLine("FAIL: CLEANER_SCAN_OK returned empty categories");
+                    return 1;
+                }
+                Console.WriteLine("CLEANER_SCAN_OK (Categories=" + scanCats.Count + ")");
+
+                // Profile JSON Export / Import round-trip test
+                List<string> sampleIds = new List<string>();
+                sampleIds.Add("net_nagle");
+                sampleIds.Add("perf_mmcss");
+                string exportedJson = ProfileSharing.ExportProfileJson("SelfTestProfile", sampleIds);
+                string importedName;
+                List<string> importedIds = ProfileSharing.ImportProfileJson(exportedJson, out importedName);
+                if (importedIds == null || importedIds.Count != 2 || importedIds[0] != "net_nagle" || importedIds[1] != "perf_mmcss")
+                {
+                    Console.WriteLine("FAIL: PROFILE_JSON_OK round-trip mismatch");
+                    return 1;
+                }
+                Console.WriteLine("PROFILE_JSON_OK");
 
                 // WPF UI instantiation + TR/EN tab rendering check
                 MainWindow smokeWin = new MainWindow();

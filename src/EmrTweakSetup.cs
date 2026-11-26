@@ -2,6 +2,7 @@ using System;
 using System.Diagnostics;
 using System.IO;
 using System.Reflection;
+using System.Text;
 using System.Threading;
 using System.Windows;
 using System.Windows.Controls;
@@ -33,7 +34,7 @@ namespace EmrTweakSetup
 
     public static class SetupEngine
     {
-        public const string AppVersion = "1.0.0";
+        public const string AppVersion = "2.0.0";
         public const string PayloadResourceName = "EmrTweak.exe";
         public const string MainExeName = "EmrTweak.exe";
         public const string UninstallerExeName = "Uninstall-EmrTweak.exe";
@@ -379,13 +380,39 @@ namespace EmrTweakSetup
             }
         }
 
+        public static string EscapePowerShellSingleQuoted(string value)
+        {
+            if (value == null)
+            {
+                return string.Empty;
+            }
+            return value.Replace("'", "''");
+        }
+
+        public static string BuildSelfDeleteArguments(string exePath, string dirPath)
+        {
+            string escapedExe = EscapePowerShellSingleQuoted(exePath);
+            string escapedDir = EscapePowerShellSingleQuoted(dirPath);
+            string script = string.Format(
+                "Start-Sleep -Seconds 2; " +
+                "$exe = '{0}'; " +
+                "$dir = '{1}'; " +
+                "if (Test-Path -LiteralPath $exe) {{ Remove-Item -LiteralPath $exe -Force -ErrorAction SilentlyContinue }}; " +
+                "if ((Test-Path -LiteralPath $dir) -and ((Get-ChildItem -LiteralPath $dir -Force -ErrorAction SilentlyContinue | Measure-Object).Count -eq 0)) {{ Remove-Item -LiteralPath $dir -Force -ErrorAction SilentlyContinue }}",
+                escapedExe,
+                escapedDir
+            );
+            string encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(script));
+            return "-NoProfile -WindowStyle Hidden -EncodedCommand " + encoded;
+        }
+
         private static void ScheduleSelfDelete(string exePath, string dirPath)
         {
             try
             {
                 ProcessStartInfo psi = new ProcessStartInfo();
-                psi.FileName = "cmd.exe";
-                psi.Arguments = string.Format("/c ping 127.0.0.1 -n 3 > nul & del /f /q \"{0}\" & rmdir \"{1}\"", exePath, dirPath);
+                psi.FileName = "powershell.exe";
+                psi.Arguments = BuildSelfDeleteArguments(exePath, dirPath);
                 psi.CreateNoWindow = true;
                 psi.UseShellExecute = false;
                 psi.WindowStyle = ProcessWindowStyle.Hidden;
@@ -934,6 +961,31 @@ namespace EmrTweakSetup
                 return 1;
             }
             Console.WriteLine("SETUP_UI_OK (LangSwitch=True)");
+
+            string trickyDir = @"C:\Temp\Emr & Tweak's %TEMP% ^Test";
+            string trickyExe = trickyDir + @"\Uninstall-EmrTweak.exe";
+            string selfDeleteArgs = SetupEngine.BuildSelfDeleteArguments(trickyExe, trickyDir);
+            const string expectedPrefix = "-NoProfile -WindowStyle Hidden -EncodedCommand ";
+            if (string.IsNullOrEmpty(selfDeleteArgs) || !selfDeleteArgs.StartsWith(expectedPrefix, StringComparison.Ordinal))
+            {
+                Console.WriteLine("SELF_TEST_FAIL: Self-delete command missing EncodedCommand prefix.");
+                return 1;
+            }
+            if (selfDeleteArgs.IndexOf('&') >= 0 || selfDeleteArgs.IndexOf('%') >= 0 || selfDeleteArgs.IndexOf('^') >= 0)
+            {
+                Console.WriteLine("SELF_TEST_FAIL: Self-delete arguments contain raw shell metacharacters.");
+                return 1;
+            }
+            string b64Payload = selfDeleteArgs.Substring(expectedPrefix.Length);
+            string decodedScript = Encoding.Unicode.GetString(Convert.FromBase64String(b64Payload));
+            if (decodedScript.IndexOf("-LiteralPath", StringComparison.Ordinal) < 0 ||
+                decodedScript.IndexOf("Emr & Tweak''s %TEMP% ^Test", StringComparison.Ordinal) < 0)
+            {
+                Console.WriteLine("SELF_TEST_FAIL: Decoded self-delete script did not escape paths safely.");
+                return 1;
+            }
+            Console.WriteLine("SETUP_ESCAPING_OK");
+
             Console.WriteLine("SETUP_SELF_TEST_RESULT=PASS");
             return 0;
         }

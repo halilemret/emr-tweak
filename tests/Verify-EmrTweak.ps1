@@ -69,7 +69,19 @@ if ($SelfRes.Output -match "CATALOG_COUNT=(\d+)") {
     exit 1
 }
 
-foreach ($Marker in @("BILINGUAL_CHECK_OK", "NO_ATLAS_DEPENDENCY_OK", "LIVE_STATE_SCAN_OK", "REVERSIBLE_REGISTRY_TEST_OK", "UI_INSTANTIATION_OK (Tabs=7, LangSwitch=True)", "SELF_TEST_RESULT=PASS")) {
+foreach ($Marker in @(
+    "BILINGUAL_CHECK_OK",
+    "NO_ATLAS_DEPENDENCY_OK",
+    "LIVE_STATE_SCAN_OK",
+    "REVERSIBLE_REGISTRY_TEST_OK",
+    "SNAPSHOT_BACKUP_OK",
+    "RUNPROCESS_ASYNC_OK",
+    "METRICS_REPORT_OK",
+    "CLEANER_SCAN_OK",
+    "PROFILE_JSON_OK",
+    "UI_INSTANTIATION_OK (Tabs=8, LangSwitch=True)",
+    "SELF_TEST_RESULT=PASS"
+)) {
     if ($SelfRes.Output -match [regex]::Escape($Marker)) {
         Write-Host "[PASS] $Marker" -ForegroundColor Green
     } else {
@@ -101,7 +113,13 @@ if ($SetupRes.ExitCode -ne 0) {
     exit 1
 }
 
-foreach ($SetupMarker in @("SETUP_PAYLOAD_OK", "SETUP_INSTALL_TEST_OK", "SETUP_UI_OK (LangSwitch=True)", "SETUP_SELF_TEST_RESULT=PASS")) {
+foreach ($SetupMarker in @(
+    "SETUP_PAYLOAD_OK",
+    "SETUP_INSTALL_TEST_OK",
+    "SETUP_UI_OK (LangSwitch=True)",
+    "SETUP_ESCAPING_OK",
+    "SETUP_SELF_TEST_RESULT=PASS"
+)) {
     if ($SetupRes.Output -match [regex]::Escape($SetupMarker)) {
         Write-Host "[PASS] $SetupMarker" -ForegroundColor Green
     } else {
